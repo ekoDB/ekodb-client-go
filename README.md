@@ -147,6 +147,11 @@ request:
 | `RedirectSameOrigin` (default) | Follows up to 10 redirects that stay on the origin (scheme, host and port) of the request. A redirect leaving the origin is refused |
 | `RedirectNever`                | Follows no redirect                                                                                                                 |
 
+Under `RedirectSameOrigin`, a 301, 302 or 303 answering a request other than
+`GET` or `HEAD` is refused too: following it would send a `GET` without the
+body, so a find, for example, would lose its filter and limit. A 307 or 308
+keeps the method and the body and is followed.
+
 The `AdminClient` never follows a redirect, and a WebSocket upgrade is never
 redirected: a subscription whose reconnect is redirected closes its channel.
 
@@ -161,6 +166,24 @@ if errors.As(err, &refused) && refused.StatusCode == http.StatusPermanentRedirec
     log.Printf("fix the base URL: %s", refused.Message)
 }
 ```
+
+### Cached token
+
+`CachedToken` returns the token the client holds, and `false` when it holds
+none. It never contacts the server and does not wait for a token exchange in
+flight.
+
+```go
+if token, ok := client.CachedToken(); ok {
+    // req is a request of your own to the same server.
+    req.Header.Set("Authorization", "Bearer "+token)
+}
+```
+
+The token may be near or past its expiry, or already refused by the server. A
+refresh that fails leaves the cache as it was, so the earlier token is still
+returned afterwards, and none is returned when `ClearTokenCache` had emptied the
+cache. `RefreshToken` fetches a new one.
 
 ## ✨ Features
 
@@ -487,6 +510,9 @@ fn := ekodb.UserFunction{
 - `ConnectWS() (*WebSocketClient, error)` — derives WS URL from base URL
 - `WebSocket(wsURL string) (*WebSocketClient, error)` — manual URL
 - `Close() error`
+
+The upgrade request carries the token in its `Authorization` header only. The
+client adds nothing to the URL query.
 
 **Full CRUD (15 methods):**
 
