@@ -68,10 +68,20 @@ func TestTokenRefreshOnUnauthorized(t *testing.T) {
 	}
 
 	// Verify the client now holds the new token
-	got := client.getToken()
+	got := tokenOf(t, client)
 	if got != newToken {
 		t.Errorf("Expected token %q, got %q", newToken, got)
 	}
+}
+
+// tokenOf returns the token a request of the client would carry.
+func tokenOf(t *testing.T, client *Client) string {
+	t.Helper()
+	token, err := client.getToken()
+	if err != nil {
+		t.Errorf("token: %v", err)
+	}
+	return token
 }
 
 // TestRefreshTokenIfStaleSkipsDuplicate verifies that concurrent goroutines
@@ -128,7 +138,7 @@ func TestRefreshTokenIfStaleSkipsDuplicate(t *testing.T) {
 	}
 
 	// Token should be the new one
-	got := client.getToken()
+	got := tokenOf(t, client)
 	if got != "new-token" {
 		t.Errorf("Expected token %q, got %q", "new-token", got)
 	}
@@ -215,7 +225,7 @@ func TestConcurrentRequestsAfterTokenRefresh(t *testing.T) {
 	}
 
 	// Verify final token
-	got := client.getToken()
+	got := tokenOf(t, client)
 	if got != newToken {
 		t.Errorf("Expected token %q, got %q", newToken, got)
 	}
@@ -255,7 +265,7 @@ func TestGetTokenIsThreadSafe(t *testing.T) {
 		go func() {
 			defer wg.Done()
 			for j := 0; j < 100; j++ {
-				token := client.getToken()
+				token := tokenOf(t, client)
 				if token == "" {
 					t.Error("getToken() returned empty string during concurrent access")
 					return
@@ -386,7 +396,7 @@ func TestTokenExpiryProactiveRefresh(t *testing.T) {
 	client.tokenMu.Unlock()
 
 	// getToken() should detect the near-expiry and proactively refresh
-	got := client.getToken()
+	got := tokenOf(t, client)
 
 	// Verify a refresh happened
 	count := refreshCount.Load()
@@ -446,7 +456,7 @@ func TestTokenExpiryStillValid(t *testing.T) {
 	client.tokenMu.Unlock()
 
 	// getToken() should return the cached token without any HTTP call
-	got := client.getToken()
+	got := tokenOf(t, client)
 
 	if got != cachedToken {
 		t.Errorf("Expected cached token, got different token")

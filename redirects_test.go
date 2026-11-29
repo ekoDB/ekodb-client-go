@@ -457,36 +457,238 @@ func TestAWebSocketUpgradeAnsweredWithAny3xxHasItsStatus(t *testing.T) {
 	}
 }
 
-// A refresh made ahead of expiry follows no redirect either. It fails like any
-// other such refresh, and the request goes on with the cached token.
-func TestARedirectedRefreshAheadOfExpiryKeepsTheCachedToken(t *testing.T) {
-	expiring := makeTestJWT(map[string]interface{}{"exp": time.Now().Add(30 * time.Second).Unix()})
+// refreshPath is one public way to a request whose token is refreshed ahead of
+// expiry.
+type refreshPath struct {
+	name string
+	// route is the request the call is for. It is sent sends times, answered
+	// with answer, before the refresh that is redirected.
+	route  string
+	sends  int
+	answer int
+	// exchanges is how many token exchanges succeed before that one.
+	exchanges int
+	admin     bool
+	call      func(t *testing.T, baseURL string) error
+}
+
+func insert(c *Client) error {
+	_, err := c.Insert("things", Record{"name": "a"})
+	return err
+}
+
+func connectWS(c *Client) error {
+	socket, err := c.ConnectWS()
+	if err == nil {
+		_ = socket.Close()
+	}
+	return err
+}
+
+var refreshPaths = []refreshPath{
+	{name: "ListCollections", route: "/api/collections", exchanges: 1, call: onClient(listCollections)},
+	{name: "Insert", route: "/api/insert/things", exchanges: 1, call: onClient(insert)},
+	{name: "SubscribeSSE", route: "/api/subscribe/things", exchanges: 1, call: onClient(subscribeSSE)},
+	{name: "RawCompletionStream", route: "/api/chat/complete/stream", exchanges: 1, call: onClient(rawStream)},
+	{name: "RawCompletionStreamWithProgress", route: "/api/chat/complete/stream", exchanges: 1, call: onClient(progressStream)},
+	{name: "ChatMessageStream", route: "/api/chat/chat/messages/stream", exchanges: 1, call: onClient(chatStream)},
+	// A stream that first has to fetch a token, and gets one about to expire.
+	{name: "SubscribeSSE without a token", route: "/api/subscribe/things", exchanges: 2, call: withoutToken(subscribeSSE)},
+	{name: "RawCompletionStream without a token", route: "/api/chat/complete/stream", exchanges: 2, call: withoutToken(rawStream)},
+	{name: "RawCompletionStreamWithProgress without a token", route: "/api/chat/complete/stream", exchanges: 2, call: withoutToken(progressStream)},
+	{name: "ChatMessageStream without a token", route: "/api/chat/chat/messages/stream", exchanges: 2, call: withoutToken(chatStream)},
+	{name: "ConnectWS", route: "/api/ws", exchanges: 1, call: onClient(connectWS)},
+	{name: "retry after a 429", route: "/api/collections", sends: 1, answer: 429, exchanges: 2, call: onClient(listCollections)},
+	{name: "retry after a 401", route: "/api/collections", sends: 1, answer: 401, exchanges: 3, call: onClient(listCollections)},
+	{name: "ListAPIKeys", route: "/api/auth/keys", exchanges: 1, admin: true, call: onAdmin(listKeys)},
+	{name: "admin retry after a 401", route: "/api/auth/keys", sends: 1, answer: 401, exchanges: 3, admin: true, call: onAdmin(listKeys)},
+}
+
+// expiringToken is a token a request refreshes before it is sent. Each serial
+// gives another token.
+func expiringToken(serial int) string {
+	return makeTestJWT(map[string]interface{}{"exp": time.Now().Add(30 * time.Second).Unix(), "serial": serial})
+}
+
+func writeTokenValue(w http.ResponseWriter, token string) {
+	w.Header().Set("Content-Type", "application/json")
+	_, _ = fmt.Fprintf(w, `{"token":%q}`, token)
+}
+
+func TestARedirectedRefreshAheadOfExpiryReturnsTheRefusal(t *testing.T) {
+	for _, path := range refreshPaths {
+		for _, status := range redirectStatuses {
+			name := fmt.Sprintf("%s %d", path.name, status)
+			other, received := otherServer(t)
+			server, seen := mockServer(t, func(w http.ResponseWriter, req *http.Request, earlier int) {
+				switch {
+				case req.URL.Path != tokenRoute:
+					if path.answer != 0 {
+						w.Header().Set("Retry-After", "0")
+						w.WriteHeader(path.answer)
+					}
+				case earlier < path.exchanges:
+					writeTokenValue(w, expiringToken(earlier))
+				default:
+					redirectTo(w, status, targetWithSecrets(other))
+				}
+			})
+
+			err := path.call(t, server.URL)
+
+			shown := other.URL + "/moved"
+			if path.admin {
+				shown = other.URL
+			}
+			assertRefusal(t, name, err, status, shown)
+			assertNoLeak(t, name, err, path.admin)
+			assertNothingReceived(t, received)
+			if got := seen.hits(path.route); got != path.sends {
+				t.Errorf("%s: the request was sent %d times, want %d", name, got, path.sends)
+			}
+			if got, want := seen.hits(tokenRoute), path.exchanges+1; got != want {
+				t.Errorf("%s: %d token exchanges, want %d", name, got, want)
+			}
+		}
+	}
+}
+
+// Any other failure of a refresh ahead of expiry leaves the request to go on
+// with the cached token.
+func TestAnyOtherFailedRefreshAheadOfExpirySendsTheCachedToken(t *testing.T) {
+	cached := expiringToken(0)
+	upgrader := websocket.Upgrader{}
+	for _, path := range []refreshPath{
+		{name: "ListCollections", route: "/api/collections", call: onClient(listCollections)},
+		{name: "SubscribeSSE", route: "/api/subscribe/things", call: onClient(subscribeSSE)},
+		{name: "RawCompletionStream", route: "/api/chat/complete/stream", call: onClient(rawStream)},
+		{name: "ConnectWS", route: "/api/ws", call: onClient(connectWS)},
+		{name: "ListAPIKeys", route: "/api/auth/keys", call: onAdmin(listKeys)},
+	} {
+		// 0 drops the connection of the exchange.
+		for _, status := range []int{0, 300, 304, 401, 500, 503} {
+			name := fmt.Sprintf("%s %d", path.name, status)
+			server, seen := mockServer(t, func(w http.ResponseWriter, req *http.Request, earlier int) {
+				switch {
+				case req.URL.Path == tokenRoute && earlier == 0:
+					writeTokenValue(w, cached)
+				case req.URL.Path == tokenRoute && status == 0:
+					panic(http.ErrAbortHandler)
+				case req.URL.Path == tokenRoute:
+					w.WriteHeader(status)
+				case req.URL.Path == "/api/ws":
+					conn, err := upgrader.Upgrade(w, req, nil)
+					if err != nil {
+						return
+					}
+					defer func() { _ = conn.Close() }()
+					welcome(conn)
+					// Held until the client closes.
+					_, _, _ = conn.ReadMessage()
+				case req.URL.Path == "/api/collections":
+					_, _ = w.Write([]byte(`{"collections":[]}`))
+				case req.URL.Path == "/api/auth/keys":
+					_, _ = w.Write([]byte(`[]`))
+				default:
+					_, _ = w.Write([]byte("data: {\"content\":\"done\"}\n\n"))
+				}
+			})
+
+			if err := path.call(t, server.URL); err != nil {
+				t.Errorf("%s: %v", name, err)
+			}
+
+			if got := seen.hits(path.route); got != 1 {
+				t.Errorf("%s: the request was sent %d times", name, got)
+			}
+			for _, request := range seen.all() {
+				if request.path == path.route && request.authorization != "Bearer "+cached {
+					t.Errorf("%s: not sent with the cached token", name)
+				}
+			}
+		}
+	}
+}
+
+// welcome reads the client's Hello and answers it, so the client does not wait
+// for a Welcome.
+func welcome(conn *websocket.Conn) {
+	if _, _, err := conn.ReadMessage(); err == nil {
+		_ = conn.WriteJSON(map[string]any{"type": "Welcome", "payload": map[string]any{"format": "json"}})
+	}
+}
+
+// acknowledgeThenDrop upgrades a request, acknowledges one subscription and
+// drops the connection.
+func acknowledgeThenDrop(w http.ResponseWriter, req *http.Request) {
+	conn, err := (&websocket.Upgrader{}).Upgrade(w, req, nil)
+	if err != nil {
+		return
+	}
+	defer func() { _ = conn.Close() }()
+	welcome(conn)
+	var subscribe struct {
+		MessageID string `json:"messageId"`
+	}
+	if err := conn.ReadJSON(&subscribe); err != nil {
+		return
+	}
+	_ = conn.WriteJSON(map[string]any{"type": "Success", "messageId": subscribe.MessageID, "payload": map[string]any{}})
+	// Dropped once the subscription is acknowledged.
+	time.Sleep(50 * time.Millisecond)
+}
+
+// assertSubscriptionEnds subscribes on a new socket and fails unless the
+// channel closes, after dials upgrade requests in all.
+func assertSubscriptionEnds(t *testing.T, name string, baseURL string, seen *recorder, dials int) {
+	t.Helper()
+	socket, err := redirectTestClient(t, baseURL).ConnectWS()
+	if err != nil {
+		t.Fatalf("%s: connect: %v", name, err)
+	}
+	defer func() { _ = socket.Close() }()
+	notifications, err := socket.Subscribe("things")
+	if err != nil {
+		t.Fatalf("%s: subscribe: %v", name, err)
+	}
+
+	select {
+	case _, open := <-notifications:
+		if open {
+			t.Errorf("%s: unexpected notification", name)
+		}
+	case <-time.After(2 * time.Second):
+		t.Errorf("%s: the subscription was left waiting", name)
+	}
+	time.Sleep(500 * time.Millisecond)
+	if hits := seen.hits("/api/ws"); hits != dials {
+		t.Errorf("%s: dialed %d times, want %d", name, hits, dials)
+	}
+}
+
+// A subscription whose reconnect is refused for a redirected refresh ends: the
+// upgrade is not sent.
+func TestAWebSocketReconnectStopsAtARedirectedRefresh(t *testing.T) {
 	for _, status := range redirectStatuses {
+		name := fmt.Sprint(status)
 		other, received := otherServer(t)
 		server, seen := mockServer(t, func(w http.ResponseWriter, req *http.Request, earlier int) {
 			switch {
 			case req.URL.Path != tokenRoute:
-				_, _ = w.Write([]byte(`{"collections":["things"]}`))
-			case earlier == 0:
-				_, _ = fmt.Fprintf(w, `{"token":%q}`, expiring)
+				acknowledgeThenDrop(w, req)
+			// The exchange of the client, then the refresh ahead of the first dial.
+			case earlier < 2:
+				writeTokenValue(w, expiringToken(earlier))
 			default:
 				redirectTo(w, status, targetWithSecrets(other))
 			}
 		})
 
-		err := listCollections(redirectTestClient(t, server.URL))
+		assertSubscriptionEnds(t, name, server.URL, seen, 1)
 
-		if err != nil {
-			t.Errorf("%d: %v", status, err)
-		}
 		assertNothingReceived(t, received)
-		if got := seen.hits(tokenRoute); got != 2 {
-			t.Errorf("%d: token route hit %d times", status, got)
-		}
-		for _, request := range seen.all() {
-			if request.path == "/api/collections" && request.authorization != "Bearer "+expiring {
-				t.Errorf("%d: not sent with the cached token", status)
-			}
+		if got := seen.hits(tokenRoute); got != 3 {
+			t.Errorf("%s: %d token exchanges", name, got)
 		}
 	}
 }
@@ -505,7 +707,6 @@ func TestAWebSocketReconnectStopsAtA3xx(t *testing.T) {
 	for _, next := range answers {
 		name := fmt.Sprintf("%d location=%v", next.status, next.location)
 		other, received := otherServer(t)
-		upgrader := websocket.Upgrader{}
 		server, seen := mockServer(t, func(w http.ResponseWriter, req *http.Request, earlier int) {
 			switch {
 			case req.URL.Path == tokenRoute:
@@ -516,49 +717,12 @@ func TestAWebSocketReconnectStopsAtA3xx(t *testing.T) {
 				}
 				w.WriteHeader(next.status)
 			default:
-				conn, err := upgrader.Upgrade(w, req, nil)
-				if err != nil {
-					return
-				}
-				defer func() { _ = conn.Close() }()
-				// The Hello, answered so the client does not wait for a Welcome.
-				if _, _, err := conn.ReadMessage(); err != nil {
-					return
-				}
-				_ = conn.WriteJSON(map[string]any{"type": "Welcome", "payload": map[string]any{"format": "json"}})
-				var subscribe struct {
-					MessageID string `json:"messageId"`
-				}
-				if err := conn.ReadJSON(&subscribe); err != nil {
-					return
-				}
-				_ = conn.WriteJSON(map[string]any{"type": "Success", "messageId": subscribe.MessageID, "payload": map[string]any{}})
-				// Dropped once the subscription is acknowledged.
-				time.Sleep(50 * time.Millisecond)
+				acknowledgeThenDrop(w, req)
 			}
 		})
-		socket, err := redirectTestClient(t, server.URL).ConnectWS()
-		if err != nil {
-			t.Fatalf("%s: connect: %v", name, err)
-		}
-		notifications, err := socket.Subscribe("things")
-		if err != nil {
-			t.Fatalf("%s: subscribe: %v", name, err)
-		}
 
-		select {
-		case _, open := <-notifications:
-			if open {
-				t.Errorf("%s: unexpected notification", name)
-			}
-		case <-time.After(2 * time.Second):
-			t.Errorf("%s: the subscription was left waiting", name)
-		}
-		time.Sleep(500 * time.Millisecond)
-		if hits := seen.hits("/api/ws"); hits != 2 {
-			t.Errorf("%s: dialed %d times", name, hits)
-		}
+		assertSubscriptionEnds(t, name, server.URL, seen, 2)
+
 		assertNothingReceived(t, received)
-		_ = socket.Close()
 	}
 }

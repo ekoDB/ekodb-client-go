@@ -69,14 +69,13 @@ func (e *RateLimitError) Error() string {
 
 // HTTPError represents an HTTP error with status code.
 //
-// No redirect is followed. A call answered with a 301, 302, 303, 307 or 308
-// fails with an HTTPError of that status, or an error wrapping one, and does not
-// send that request again. Message names the target without user information,
-// query or fragment (its origin only on the client behind an AdminClient), or
-// says that no address could be read. The server received the request, so a
-// refused write may already have been applied. A token refresh made ahead of
-// expiry is the exception: its refusal is logged, the request that prompted it
-// goes on with the cached token, and a later request tries the refresh again.
+// No redirect is followed. A call whose request, or a token exchange made for
+// it, is answered with a 301, 302, 303, 307 or 308 fails with an HTTPError of
+// that status, or an error wrapping one, and does not send what was redirected
+// again. Message names the target without user information, query or fragment
+// (its origin only on the client behind an AdminClient), or says that no address
+// could be read. A request refused for its own redirect reached the server, so a
+// refused write may already have been applied.
 //
 // For a failed call on an existing transaction (CommitTransaction,
 // RollbackTransaction, CreateSavepoint, RollbackToSavepoint and
@@ -222,8 +221,10 @@ func (c *Client) IsNearRateLimit() bool {
 
 // getToken returns the current token (thread-safe).
 // If the cached token is about to expire (within 60 seconds), it proactively
-// refreshes to avoid returning a token that will expire mid-request.
-func (c *Client) getToken() string {
+// refreshes to avoid returning a token that will expire mid-request. A refresh
+// that fails is logged and the cached token returned, except one refused for a
+// redirect: that refusal is returned, with no token.
+func (c *Client) getToken() (string, error) {
 	c.tokenMu.RLock()
 	token := c.token
 	expiry := c.tokenExpiry
@@ -235,8 +236,11 @@ func (c *Client) getToken() string {
 		if now+60 >= expiry {
 			log.Printf("Token expiring soon (%ds left), refreshing proactively", expiry-now)
 			if err := c.refreshToken(); err != nil {
+				if isRefusedRedirect(err) {
+					return "", err
+				}
 				log.Printf("Proactive token refresh failed: %v (returning existing token)", err)
-				return token // Return existing token as fallback
+				return token, nil // Return existing token as fallback
 			}
 			c.tokenMu.RLock()
 			token = c.token
@@ -244,7 +248,22 @@ func (c *Client) getToken() string {
 		}
 	}
 
-	return token
+	return token, nil
+}
+
+// streamToken returns the token a stream request is sent with, fetching one when
+// none is cached.
+func (c *Client) streamToken() (string, error) {
+	token, err := c.getToken()
+	if err == nil && token == "" {
+		if err = c.refreshToken(); err == nil {
+			token, err = c.getToken()
+		}
+	}
+	if err != nil {
+		return "", fmt.Errorf("failed to get auth token: %w", err)
+	}
+	return token, nil
 }
 
 // refreshToken gets a new authentication token (thread-safe, no stale token check - used at init)
@@ -500,7 +519,10 @@ func (c *Client) makeRequestWithRetry(method, path string, data interface{}, att
 	}
 
 	// Capture the token used for this request so we can pass it to refreshTokenIfStale
-	usedToken := c.getToken()
+	usedToken, err := c.getToken()
+	if err != nil {
+		return nil, fmt.Errorf("failed to refresh token: %w", err)
+	}
 	req.Header.Set("Authorization", "Bearer "+usedToken)
 	req.Header.Set("Content-Type", contentType)
 	req.Header.Set("Accept", contentType)

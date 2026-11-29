@@ -356,12 +356,9 @@ func (c *Client) RawCompletionStream(request RawCompletionRequest) (*RawCompleti
 	if err != nil {
 		return nil, fmt.Errorf("failed to create request: %w", err)
 	}
-	token := c.getToken()
-	if token == "" {
-		if err := c.refreshToken(); err != nil {
-			return nil, fmt.Errorf("failed to get auth token: %w", err)
-		}
-		token = c.getToken()
+	token, err := c.streamToken()
+	if err != nil {
+		return nil, err
 	}
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("Accept", "text/event-stream")
@@ -429,12 +426,9 @@ func (c *Client) RawCompletionStreamWithProgress(request RawCompletionRequest, o
 	if err != nil {
 		return nil, fmt.Errorf("failed to create request: %w", err)
 	}
-	token := c.getToken()
-	if token == "" {
-		if err := c.refreshToken(); err != nil {
-			return nil, fmt.Errorf("failed to get auth token: %w", err)
-		}
-		token = c.getToken()
+	token, err := c.streamToken()
+	if err != nil {
+		return nil, err
 	}
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("Accept", "text/event-stream")
@@ -511,8 +505,7 @@ func (c *Client) SubmitChatToolResult(sessionID, callID string, success bool, re
 // NOT a result: it resets the server's per-tool wait deadline (config
 // client_tool_timeout_secs, default 60s) so a slow confirmation or a long-running
 // tool doesn't get the turn timed out mid-response. Send it periodically while the
-// tool is still working, then call SubmitChatToolResult once when it completes
-// (pairs with ekoDB#530).
+// tool is still working, then call SubmitChatToolResult once when it completes.
 func (c *Client) SubmitChatToolKeepalive(sessionID, callID string) error {
 	body := map[string]interface{}{
 		"call_id":   callID,
@@ -906,12 +899,9 @@ func (c *Client) ChatMessageStream(ctx context.Context, sessionID string, reques
 	if err != nil {
 		return nil, fmt.Errorf("failed to create request: %w", err)
 	}
-	token := c.getToken()
-	if token == "" {
-		if err := c.refreshToken(); err != nil {
-			return nil, fmt.Errorf("failed to get auth token: %w", err)
-		}
-		token = c.getToken()
+	token, err := c.streamToken()
+	if err != nil {
+		return nil, err
 	}
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("Accept", "text/event-stream")
@@ -1068,12 +1058,9 @@ func (c *Client) SubscribeSSE(ctx context.Context, collection string, opts *Subs
 		}
 	}
 
-	token := c.getToken()
-	if token == "" {
-		if err := c.refreshToken(); err != nil {
-			return nil, fmt.Errorf("failed to get auth token: %w", err)
-		}
-		token = c.getToken()
+	token, err := c.streamToken()
+	if err != nil {
+		return nil, err
 	}
 
 	req, err := http.NewRequestWithContext(ctx, "GET", sseURL, nil)

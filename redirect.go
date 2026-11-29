@@ -72,6 +72,13 @@ func (c *Client) refuseRedirects(next http.RoundTripper) http.RoundTripper {
 	})
 }
 
+// isRefusedRedirect reports whether err is, or wraps, the refusal of a
+// redirect.
+func isRefusedRedirect(err error) bool {
+	var refused *HTTPError
+	return errors.As(err, &refused) && isRedirect(refused.StatusCode)
+}
+
 // do sends a request through client. A refused redirect is returned on its own,
 // without the *url.Error net/http wraps it in, which quotes the request URL.
 func do(client *http.Client, req *http.Request) (*http.Response, error) {
