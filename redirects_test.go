@@ -7,6 +7,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"strings"
 	"sync"
 	"testing"
@@ -299,7 +300,7 @@ func TestAdminTokenExchangeNeverFollowsARedirect(t *testing.T) {
 		if got := received.all(); len(got) != 0 {
 			t.Errorf("%d: the second server received %+v", status, got)
 		}
-		assertRefused(t, err, status, other)
+		assertRefusedAdmin(t, err, status, other)
 		if hits := seen.hits("/api/auth/token"); hits != 1 {
 			t.Errorf("%d: token route hit %d times", status, hits)
 		}
@@ -442,6 +443,35 @@ func TestAnAdminRefusalDoesNotNameTheKeyInThePath(t *testing.T) {
 	}
 }
 
+// The exchange an admin client sends again after a 401 is refused the same way.
+func TestAdminTokenRefreshNamesTheOriginOnly(t *testing.T) {
+	other, received := otherServer(t)
+	server, seen := mockServer(t, func(w http.ResponseWriter, req *http.Request, earlier int) {
+		switch {
+		case req.URL.Path != "/api/auth/token":
+			w.WriteHeader(http.StatusUnauthorized)
+		case earlier == 0:
+			writeToken(w)
+		default:
+			redirectTo(w, 307, targetWithSecrets(other))
+		}
+	})
+	admin, err := NewAdminClient(server.URL, redirectAPIKey)
+	if err != nil {
+		t.Fatalf("admin: %v", err)
+	}
+
+	_, err = admin.ListAPIKeys()
+
+	assertRefusedAdmin(t, err, 307, other)
+	if got := received.all(); len(got) != 0 {
+		t.Errorf("the second server received %+v", got)
+	}
+	if hits := seen.hits("/api/auth/token"); hits != 2 {
+		t.Errorf("token route hit %d times", hits)
+	}
+}
+
 // A subscription whose reconnect is redirected ends: it is not dialed again.
 func TestAWebSocketReconnectStopsAtARedirect(t *testing.T) {
 	other, received := otherServer(t)
@@ -498,5 +528,40 @@ func TestAWebSocketReconnectStopsAtARedirect(t *testing.T) {
 	}
 	if got := received.all(); len(got) != 0 {
 		t.Errorf("the second server received %+v", got)
+	}
+}
+
+// sameOrigin decides which redirects keep the token, so its normalisation is
+// pinned: a default port written or left out, an IPv6 literal, and the case of
+// the scheme and host.
+func TestSameOrigin(t *testing.T) {
+	at := func(scheme, host string) *url.URL { return &url.URL{Scheme: scheme, Host: host} }
+	for _, test := range []struct {
+		name string
+		a, b *url.URL
+		same bool
+	}{
+		{"http default port written", at("http", "db.example"), at("http", "db.example:80"), true},
+		{"https default port written", at("https", "db.example:443"), at("https", "db.example"), true},
+		{"the other scheme's default port", at("http", "db.example"), at("http", "db.example:443"), false},
+		{"a different port", at("https", "db.example"), at("https", "db.example:8443"), false},
+		{"a different scheme on one port", at("https", "db.example:8443"), at("http", "db.example:8443"), false},
+		{"https to http", at("https", "db.example"), at("http", "db.example"), false},
+		{"IPv6 default port written", at("http", "[::1]"), at("http", "[::1]:80"), true},
+		{"IPv6 one port", at("http", "[::1]:8080"), at("http", "[::1]:8080"), true},
+		{"IPv6 a different port", at("http", "[::1]:8080"), at("http", "[::1]:8081"), false},
+		{"IPv6 a different address", at("http", "[::1]:8080"), at("http", "[::2]:8080"), false},
+		{"IPv6 hex case", at("https", "[2001:DB8::A]"), at("https", "[2001:db8::a]:443"), true},
+		{"scheme case", at("HTTPS", "db.example"), at("https", "db.example:443"), true},
+		{"host case", at("https", "DB.Example"), at("https", "db.example"), true},
+		{"a subdomain", at("https", "db.example"), at("https", "a.db.example"), false},
+		{"a different host", at("http", "127.0.0.1:8081"), at("http", "localhost:8081"), false},
+	} {
+		if got := sameOrigin(test.a, test.b); got != test.same {
+			t.Errorf("%s: sameOrigin(%s, %s) = %v", test.name, test.a, test.b, got)
+		}
+		if got := sameOrigin(test.b, test.a); got != test.same {
+			t.Errorf("%s reversed: sameOrigin(%s, %s) = %v", test.name, test.b, test.a, got)
+		}
 	}
 }

@@ -152,8 +152,8 @@ redirected: a subscription whose reconnect is redirected closes its channel.
 
 A refused redirect is an `*HTTPError` with the redirect status, and it is not
 retried. Its message names the target without user information, query or
-fragment; an admin request names the target's origin only, because an admin path
-can hold a key.
+fragment; every `AdminClient` refusal, its token exchange included, names the
+target's origin only, because an admin path can hold a key.
 
 ```go
 var refused *ekodb.HTTPError

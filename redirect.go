@@ -139,11 +139,12 @@ func (c *Client) doData(client *http.Client, req *http.Request) (*http.Response,
 }
 
 // doTokenExchange sends the request that carries the API key. It follows no
-// redirect, whatever the client's policy.
+// redirect, whatever the client's policy. The admin client's refusal names the
+// target's origin only, like every other admin refusal.
 func (c *Client) doTokenExchange(req *http.Request) (*http.Response, error) {
 	exchange := *c.httpClient
 	exchange.CheckRedirect = refuseRedirect
 	return do(&exchange, req, func(resp *http.Response, target *url.URL) *HTTPError {
-		return refusedRedirect(resp.StatusCode, shownTarget(target, false), tokenRedirectReason)
+		return refusedRedirect(resp.StatusCode, shownTarget(target, c.redactErrors), tokenRedirectReason)
 	})
 }
