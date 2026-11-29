@@ -254,7 +254,7 @@ func TestAdminRejectsRedirectsWithoutForwardingCredentials(t *testing.T) {
 	_, err := client.CreateAPIKey(CreateAPIKeyRequest{})
 	// The refusal names the status and the origin it pointed to, nothing else.
 	if err == nil || forwarded.Load() != 0 || !strings.Contains(err.Error(), "307") || !strings.Contains(err.Error(), destination.URL) || strings.Contains(err.Error(), "secret") {
-		t.Fatalf("unsafe admin redirect: %v", err)
+		t.Fatal("unsafe admin redirect")
 	}
 }
 
