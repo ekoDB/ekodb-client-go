@@ -6,6 +6,36 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Security
+
+- The WebSocket upgrade carries the token in its `Authorization` header only. It
+  was also set as a `token` URL query parameter, and URLs are written to proxy
+  and server logs. A query in the URL passed to `WebSocket` is now sent as
+  written, where before it was re-encoded to add the parameter
+  (ekoDB/ekodb-client-go#135).
+
+### Added
+
+- `Client.CachedToken` returns the token the client holds, and `false` when it
+  holds none, without contacting the server or waiting for a token exchange in
+  flight. The token may be near or past its expiry (ekoDB/ekodb-client#438).
+
+### Changed
+
+- Under `RedirectSameOrigin`, a 301, 302 or 303 answering a request other than
+  `GET` or `HEAD` is refused with an `*HTTPError` that has the redirect status,
+  and is not retried. Before, a redirect on the same origin was followed as a
+  `GET` without the body, so a find could come back without its filter and
+  limit. A 307 or 308 on the same origin is still followed with the method and
+  body (ekoDB/ekodb-client#438).
+
+### Fixed
+
+- `make index-release` creates its temporary file under `TMPDIR`
+  (ekoDB/ekodb-client-go#135).
+
 ## [0.35.0] - 2026-11-29
 
 ### Security
