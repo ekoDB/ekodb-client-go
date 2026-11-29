@@ -19,7 +19,9 @@ type RedirectPolicy int
 const (
 	// RedirectSameOrigin follows up to 10 redirects that stay on the origin
 	// (scheme, host and port) of the request. A redirect that leaves the origin
-	// is refused. It is the zero value and the default.
+	// is refused, and so is a 301, 302 or 303 answering a method other than GET
+	// or HEAD: following it would send a GET without the body. It is the zero
+	// value and the default.
 	RedirectSameOrigin RedirectPolicy = iota
 	// RedirectNever follows no redirect.
 	RedirectNever
@@ -34,8 +36,20 @@ const (
 	websocketRedirectReason = "a WebSocket upgrade is never redirected; use the address the server answers on"
 	neverRedirectReason     = "the redirect policy follows no redirect"
 	originRedirectReason    = "the redirect leaves the origin of the request; set the base URL to the address the server answers on"
+	methodRedirectReason    = "the redirect would change the request to a GET without its body; set the base URL to the address the server answers on"
 	countRedirectReason     = "too many redirects"
 )
+
+// changesRequest reports whether following a redirect with this status would
+// send a different request: a 301, 302 or 303 answering any method but GET or
+// HEAD is followed by net/http as a GET without the body.
+func changesRequest(status int, method string) bool {
+	switch status {
+	case http.StatusMovedPermanently, http.StatusFound, http.StatusSeeOther:
+		return method != http.MethodGet && method != http.MethodHead
+	}
+	return false
+}
 
 // sameOrigin reports whether two URLs have the same scheme, host and port.
 func sameOrigin(a, b *url.URL) bool {
@@ -55,9 +69,11 @@ func sameOrigin(a, b *url.URL) bool {
 
 // checkRedirect is the http.Client.CheckRedirect of a data request. Go itself
 // keeps the Authorization header for the same host name on any port or scheme,
-// so a redirect is followed only on the origin of the first request.
+// so a redirect is followed only on the origin of the first request, and only
+// when the next request keeps the method that was sent.
 func (p RedirectPolicy) checkRedirect(req *http.Request, via []*http.Request) error {
-	if p == RedirectSameOrigin && len(via) <= maxRedirects && sameOrigin(via[0].URL, req.URL) {
+	if p == RedirectSameOrigin && len(via) <= maxRedirects && sameOrigin(via[0].URL, req.URL) &&
+		!changesRequest(req.Response.StatusCode, via[len(via)-1].Method) {
 		return nil
 	}
 	return http.ErrUseLastResponse
@@ -133,6 +149,8 @@ func (c *Client) doData(client *http.Client, req *http.Request) (*http.Response,
 			reason = neverRedirectReason
 		case !sameOrigin(resp.Request.URL, target):
 			reason = originRedirectReason
+		case changesRequest(resp.StatusCode, resp.Request.Method):
+			reason = methodRedirectReason
 		}
 		return refusedRedirect(resp.StatusCode, shownTarget(target, false), reason)
 	})
