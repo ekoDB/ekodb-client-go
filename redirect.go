@@ -36,7 +36,7 @@ const (
 	websocketRedirectReason = "a WebSocket upgrade is never redirected; use the address the server answers on"
 	neverRedirectReason     = "the redirect policy follows no redirect"
 	originRedirectReason    = "the redirect leaves the origin of the request; set the base URL to the address the server answers on"
-	methodRedirectReason    = "the redirect would change the request to a GET without its body; set the base URL to the address the server answers on"
+	methodRedirectReason    = "the redirect would change the request to a GET without its body; the server or a proxy in front of it must answer this address without that redirect"
 	countRedirectReason     = "too many redirects"
 )
 
