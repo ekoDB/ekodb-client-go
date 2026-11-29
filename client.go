@@ -69,10 +69,20 @@ func (e *RateLimitError) Error() string {
 
 // HTTPError represents an HTTP error with status code.
 //
+// No redirect is followed. A call answered with a 301, 302, 303, 307 or 308
+// fails with an HTTPError of that status, or an error wrapping one, and does not
+// send that request again. Message names the target without user information,
+// query or fragment (its origin only on the client behind an AdminClient), or
+// says that no address could be read. The server received the request, so a
+// refused write may already have been applied. A token refresh made ahead of
+// expiry is the exception: its refusal is logged, the request that prompted it
+// goes on with the cached token, and a later request tries the refresh again.
+//
 // For a failed call on an existing transaction (CommitTransaction,
 // RollbackTransaction, CreateSavepoint, RollbackToSavepoint and
-// ReleaseSavepoint), Message is the server's error text (the raw body when the
-// body is not the JSON error) and Retryable is the server's retryable flag:
+// ReleaseSavepoint) that is not a refused redirect, Message is the server's
+// error text (the raw body when the body is not the JSON error) and Retryable
+// is the server's retryable flag:
 // true means begin a new transaction and run the work again, since the client
 // never re-sends those calls itself. On a client that redacts errors (the one
 // behind an AdminClient), Message is "admin request failed" instead of the
@@ -102,31 +112,27 @@ type ClientConfig struct {
 	MaxRetries  int                 // Maximum number of retry attempts (default: 3)
 	Timeout     time.Duration       // Request timeout (default: 30s)
 	Format      SerializationFormat // Serialization format (default: MessagePack for best performance, use JSON for debugging)
-	// RedirectPolicy says which redirects are followed (default:
-	// RedirectSameOrigin). The token exchange never follows one.
-	RedirectPolicy RedirectPolicy
 }
 
 // Client represents an ekoDB client
 type Client struct {
 	// Secret-bearing admin requests never expose remote errors or request URLs.
 	// A refused redirect names the origin the server pointed to.
-	redactErrors   bool
-	redirectPolicy RedirectPolicy
-	baseURL        string
-	apiKey         string
-	token          string
-	tokenExpiry    int64        // Unix timestamp (seconds) when the cached token expires
-	tokenMu        sync.RWMutex // Held across a token exchange
-	cachedMu       sync.RWMutex // Guards writes of token for CachedToken; never held across a request
-	httpClient     *http.Client // Normal requests (has Timeout)
-	streamClient   *http.Client // SSE streaming (no Timeout, only dial timeout)
-	shouldRetry    bool
-	maxRetries     int
-	format         SerializationFormat
-	rateLimitInfo  *RateLimitInfo
-	rateLimitMu    sync.RWMutex // Guards rateLimitInfo (written per response, read by callers)
-	schemaCache    *SchemaCache // Optional schema cache for primary_key_alias resolution
+	redactErrors  bool
+	baseURL       string
+	apiKey        string
+	token         string
+	tokenExpiry   int64        // Unix timestamp (seconds) when the cached token expires
+	tokenMu       sync.RWMutex // Held across a token exchange
+	cachedMu      sync.RWMutex // Guards writes of token for CachedToken; never held across a request
+	httpClient    *http.Client // Normal requests (has Timeout)
+	streamClient  *http.Client // SSE streaming (no Timeout, only dial timeout)
+	shouldRetry   bool
+	maxRetries    int
+	format        SerializationFormat
+	rateLimitInfo *RateLimitInfo
+	rateLimitMu   sync.RWMutex // Guards rateLimitInfo (written per response, read by callers)
+	schemaCache   *SchemaCache // Optional schema cache for primary_key_alias resolution
 }
 
 // Record represents a document in ekoDB
@@ -171,26 +177,27 @@ func newUninitializedClient(config ClientConfig) *Client {
 	// Create HTTP client with automatic gzip compression support
 	// The default transport handles Accept-Encoding and decompression automatically
 	client := &Client{
-		redirectPolicy: config.RedirectPolicy,
-		baseURL:        config.BaseURL,
-		apiKey:         config.APIKey,
-		shouldRetry:    config.ShouldRetry,
-		maxRetries:     config.MaxRetries,
-		format:         config.Format, // Default is MessagePack (0 value = MessagePack)
-		httpClient: &http.Client{
-			Timeout:       config.Timeout,
-			CheckRedirect: config.RedirectPolicy.checkRedirect,
-		},
-		// streamClient has no request Timeout so SSE streams aren't killed
-		// mid-flight. Only the TCP dial phase is bounded.
-		streamClient: &http.Client{
-			CheckRedirect: config.RedirectPolicy.checkRedirect,
-			Transport: &http.Transport{
-				DialContext: (&net.Dialer{
-					Timeout: config.Timeout,
-				}).DialContext,
-			},
-		},
+		baseURL:     config.BaseURL,
+		apiKey:      config.APIKey,
+		shouldRetry: config.ShouldRetry,
+		maxRetries:  config.MaxRetries,
+		format:      config.Format, // Default is MessagePack (0 value = MessagePack)
+	}
+	client.httpClient = &http.Client{
+		Timeout: config.Timeout,
+		// http.DefaultTransport is read when a request is sent.
+		Transport: client.refuseRedirects(roundTripperFunc(func(req *http.Request) (*http.Response, error) {
+			return http.DefaultTransport.RoundTrip(req)
+		})),
+	}
+	// streamClient has no request Timeout so SSE streams aren't killed
+	// mid-flight. Only the TCP dial phase is bounded.
+	client.streamClient = &http.Client{
+		Transport: client.refuseRedirects(&http.Transport{
+			DialContext: (&net.Dialer{
+				Timeout: config.Timeout,
+			}).DialContext,
+		}),
 	}
 
 	return client
@@ -267,7 +274,7 @@ func (c *Client) refreshTokenIfStale(staleToken string) error {
 	var resp *http.Response
 	if err == nil {
 		req.Header.Set("Content-Type", "application/json")
-		resp, err = c.doTokenExchange(req)
+		resp, err = do(c.httpClient, req)
 	}
 	if err != nil {
 		// A refused redirect carries no server text beyond its target.
@@ -498,7 +505,7 @@ func (c *Client) makeRequestWithRetry(method, path string, data interface{}, att
 	req.Header.Set("Content-Type", contentType)
 	req.Header.Set("Accept", contentType)
 
-	resp, err := c.doData(c.httpClient, req)
+	resp, err := do(c.httpClient, req)
 	if err != nil {
 		// A refused redirect is the server's answer: it is not sent again.
 		var refused *HTTPError

@@ -102,7 +102,6 @@ func NewAdminClient(baseURL, apiKey string) (*AdminClient, error) {
 func NewAdminClientWithConfig(config AdminClientConfig) (*AdminClient, error) {
 	client := newUninitializedClient(ClientConfig{BaseURL: strings.TrimRight(config.BaseURL, "/"), APIKey: config.APIKey, Timeout: config.Timeout, Format: JSON})
 	client.redactErrors = true
-	client.httpClient.CheckRedirect = refuseRedirect
 	if err := client.refreshToken(); err != nil {
 		return nil, err
 	}
