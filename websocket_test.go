@@ -1632,14 +1632,14 @@ func TestWebSocketRawCompletionError(t *testing.T) {
 // =========================================================================
 
 // reconnectTestServer is a mock WS server that accepts multiple upgrades and
-// records each incoming connection plus the Authorization/token seen on its
-// upgrade request. Used to verify auto-reconnect behaviour.
+// records each incoming connection plus the Authorization header and URL query
+// seen on its upgrade request. Used to verify auto-reconnect behaviour.
 type reconnectTestServer struct {
 	server  *httptest.Server
 	wsURL   string
 	connCh  chan *websocket.Conn
 	authCh  chan string // Authorization header per upgrade
-	tokenCh chan string // ?token= query param per upgrade
+	queryCh chan string // raw URL query per upgrade
 }
 
 func setupReconnectTestServer(t *testing.T) *reconnectTestServer {
@@ -1650,7 +1650,7 @@ func setupReconnectTestServer(t *testing.T) *reconnectTestServer {
 	rts := &reconnectTestServer{
 		connCh:  make(chan *websocket.Conn, 8),
 		authCh:  make(chan string, 8),
-		tokenCh: make(chan string, 8),
+		queryCh: make(chan string, 8),
 	}
 	rts.server = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		// Record auth context before the upgrade hijacks the request.
@@ -1659,7 +1659,7 @@ func setupReconnectTestServer(t *testing.T) *reconnectTestServer {
 		default:
 		}
 		select {
-		case rts.tokenCh <- r.URL.Query().Get("token"):
+		case rts.queryCh <- r.URL.RawQuery:
 		default:
 		}
 		conn, err := upgrader.Upgrade(w, r, nil)
@@ -1787,8 +1787,9 @@ func TestWebSocketReconnectResumesSubscription(t *testing.T) {
 	}
 }
 
-// TestWebSocketReconnectDialsWithToken verifies that a reconnect dial carries a
-// token (both the Authorization header and the ?token= query param).
+// TestWebSocketReconnectDialsWithToken verifies that the first dial and a
+// reconnect dial carry the token in the Authorization header and never in the
+// URL.
 func TestWebSocketReconnectDialsWithToken(t *testing.T) {
 	rts := setupReconnectTestServer(t)
 	defer rts.server.Close()
@@ -1802,9 +1803,12 @@ func TestWebSocketReconnectDialsWithToken(t *testing.T) {
 
 	conn1 := <-rts.connCh
 
-	// Drain the first connection's auth context.
-	<-rts.authCh
-	<-rts.tokenCh
+	if auth := <-rts.authCh; auth != "Bearer secret-jwt" {
+		t.Error("the first dial did not carry the Authorization header")
+	}
+	if query := <-rts.queryCh; query != "" {
+		t.Error("the first dial carried a URL query")
+	}
 
 	// Establish a subscription so reconnect has something to resume.
 	subErr := make(chan error, 1)
@@ -1840,12 +1844,42 @@ func TestWebSocketReconnectDialsWithToken(t *testing.T) {
 		t.Fatal("no Authorization header captured for reconnect dial")
 	}
 	select {
-	case tok := <-rts.tokenCh:
-		if tok != "secret-jwt" {
-			t.Fatalf("expected reconnect token query 'secret-jwt', got %q", tok)
+	case query := <-rts.queryCh:
+		if query != "" {
+			t.Error("the reconnect dial carried a URL query")
 		}
 	case <-time.After(2 * time.Second):
-		t.Fatal("no token query param captured for reconnect dial")
+		t.Fatal("no URL query captured for reconnect dial")
+	}
+}
+
+// TestWebSocketUpgradeURLCarriesNoToken verifies that the upgrade request of a
+// client holding an exchanged token names it in the Authorization header only,
+// and that a query in the caller's URL is sent as written.
+func TestWebSocketUpgradeURLCarriesNoToken(t *testing.T) {
+	for _, query := range []string{"", "b=2&a=1"} {
+		rts := setupReconnectTestServer(t)
+		client := &Client{token: "secret-jwt"}
+		wsURL := rts.wsURL
+		if query != "" {
+			wsURL += "?" + query
+		}
+
+		ws, err := client.WebSocket(wsURL)
+		if err != nil {
+			t.Fatalf("failed to create WebSocket client: %v", err)
+		}
+		conn := <-rts.connCh
+
+		if got := <-rts.queryCh; got != query {
+			t.Errorf("%q: the upgrade URL query was changed", query)
+		}
+		if auth := <-rts.authCh; auth != "Bearer secret-jwt" {
+			t.Errorf("%q: the upgrade did not carry the Authorization header", query)
+		}
+		_ = ws.Close()
+		_ = conn.Close()
+		rts.server.Close()
 	}
 }
 

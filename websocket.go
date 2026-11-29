@@ -268,10 +268,8 @@ func (ws *WebSocketClient) connect() error {
 		token = ws.tokenProvider()
 	}
 
-	q := u.Query()
-	q.Set("token", token)
-	u.RawQuery = q.Encode()
-
+	// The token travels in this header only: a URL is written to proxy and
+	// server logs.
 	header := make(map[string][]string)
 	header["Authorization"] = []string{"Bearer " + token}
 
