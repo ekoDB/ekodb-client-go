@@ -91,22 +91,50 @@ func targetWithSecrets(server *httptest.Server) string {
 	return strings.Replace(server.URL, "http://", "http://someone:hunter2@", 1) + "/moved?q=query-secret#fragment-secret"
 }
 
-func assertRefused(t *testing.T, err error, status int, target *httptest.Server) {
+// assertNames fails when an error does not name the status and the target. No
+// message is printed: it may hold the secret the test is about.
+func assertNames(t *testing.T, err error, status int, target string) {
 	t.Helper()
 	if err == nil {
-		t.Fatalf("%d: expected a refused redirect, got no error", status)
+		t.Errorf("%d: expected a refused redirect, got no error", status)
+		return
 	}
-	message := err.Error()
-	for _, want := range []string{fmt.Sprint(status), target.URL + "/moved"} {
-		if !strings.Contains(message, want) {
-			t.Errorf("%d: %q does not name %q", status, message, want)
+	if !strings.Contains(err.Error(), fmt.Sprint(status)) {
+		t.Errorf("%d: the refusal does not name the status", status)
+	}
+	if !strings.Contains(err.Error(), target) {
+		t.Errorf("%d: the refusal does not name the target", status)
+	}
+}
+
+// assertNoLeak names the kind of a leaked secret only: neither the secret nor
+// the message is printed.
+func assertNoLeak(t *testing.T, err error, pathToo bool) {
+	t.Helper()
+	if err == nil {
+		return
+	}
+	secrets := map[string]string{
+		"user name": "someone",
+		"password":  "hunter2",
+		"query":     "query-secret",
+		"fragment":  "fragment-secret",
+		"API key":   redirectAPIKey,
+	}
+	if pathToo {
+		secrets["path"] = "/moved"
+	}
+	for kind, secret := range secrets {
+		if strings.Contains(err.Error(), secret) {
+			t.Errorf("the refusal leaked the %s", kind)
 		}
 	}
-	for _, secret := range []string{"someone", "hunter2", "query-secret", "fragment-secret", redirectAPIKey} {
-		if strings.Contains(message, secret) {
-			t.Errorf("%d: %q contains %q", status, message, secret)
-		}
-	}
+}
+
+func assertRefused(t *testing.T, err error, status int, target *httptest.Server) {
+	t.Helper()
+	assertNames(t, err, status, target.URL+"/moved")
+	assertNoLeak(t, err, false)
 }
 
 // assertRefusedAdmin checks an admin refusal, which names the target's origin
@@ -115,25 +143,18 @@ func assertRefusedAdmin(t *testing.T, err error, status int, target *httptest.Se
 	t.Helper()
 	var refused *HTTPError
 	if !errors.As(err, &refused) || refused.StatusCode != status {
-		t.Fatalf("%d: not a refused redirect: %v", status, err)
+		t.Errorf("%d: not a refused redirect with that status", status)
 	}
-	message := err.Error()
-	if !strings.Contains(message, target.URL+":") {
-		t.Errorf("%d: %q does not name %q", status, message, target.URL)
-	}
-	for _, secret := range []string{"/moved", "someone", "hunter2", "query-secret", "fragment-secret", redirectAPIKey} {
-		if strings.Contains(message, secret) {
-			t.Errorf("%d: %q contains %q", status, message, secret)
-		}
-	}
+	assertNames(t, err, status, target.URL+":")
+	assertNoLeak(t, err, true)
 }
 
-func assertNoAuthorization(t *testing.T, r *recorder) {
+// assertNothingReceived fails when a server was asked at all, printing no
+// request: one may hold the key or the token.
+func assertNothingReceived(t *testing.T, r *recorder) {
 	t.Helper()
-	for _, request := range r.all() {
-		if request.authorization != "" || strings.Contains(request.query, redirectToken) {
-			t.Errorf("the other origin received the token: %+v", request)
-		}
+	if got := len(r.all()); got != 0 {
+		t.Errorf("the target was asked %d times", got)
 	}
 }
 
@@ -168,9 +189,7 @@ func TestTokenExchangeNeverFollowsARedirect(t *testing.T) {
 
 		_, err := NewClient(server.URL, redirectAPIKey)
 
-		if got := received.all(); len(got) != 0 {
-			t.Errorf("%d: the second server received %+v", status, got)
-		}
+		assertNothingReceived(t, received)
 		assertRefused(t, err, status, other)
 		if hits := seen.hits("/api/auth/token"); hits != 1 {
 			t.Errorf("%d: token route hit %d times", status, hits)
@@ -194,9 +213,7 @@ func TestTokenRefreshAfter401NeverFollowsARedirect(t *testing.T) {
 
 		_, err := redirectTestClient(t, server.URL).ListCollections()
 
-		if got := received.all(); len(got) != 0 {
-			t.Errorf("%d: the second server received %+v", status, got)
-		}
+		assertNothingReceived(t, received)
 		assertRefused(t, err, status, other)
 		if hits := seen.hits("/api/auth/token"); hits != 2 {
 			t.Errorf("%d: token route hit %d times", status, hits)
@@ -209,19 +226,22 @@ func TestDataRequestNeverCarriesTheTokenToAnotherPort(t *testing.T) {
 		other, received := otherServer(t)
 		server, _ := redirectingData(t, status, other.URL+"/moved")
 
-		_, _ = redirectTestClient(t, server.URL).ListCollections()
+		_, err := redirectTestClient(t, server.URL).ListCollections()
 
-		assertNoAuthorization(t, received)
+		assertNames(t, err, status, other.URL+"/moved")
+		assertNothingReceived(t, received)
 	}
 }
 
 func TestDataRequestNeverCarriesTheTokenToAnotherHost(t *testing.T) {
 	other, received := otherServer(t)
-	server, _ := redirectingData(t, 307, strings.Replace(other.URL, "127.0.0.1", "localhost", 1)+"/moved")
+	location := strings.Replace(other.URL, "127.0.0.1", "localhost", 1) + "/moved"
+	server, _ := redirectingData(t, 307, location)
 
-	_, _ = redirectTestClient(t, server.URL).ListCollections()
+	_, err := redirectTestClient(t, server.URL).ListCollections()
 
-	assertNoAuthorization(t, received)
+	assertNames(t, err, 307, location)
+	assertNothingReceived(t, received)
 }
 
 // An https server that redirects to http on the same host must not have the
@@ -243,12 +263,15 @@ func TestDataRequestNeverCarriesTheTokenFromHTTPSToHTTP(t *testing.T) {
 		t.Fatalf("token: %v", err)
 	}
 
-	_, _ = client.ListCollections()
+	_, dataErr := client.ListCollections()
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 	defer cancel()
-	_, _ = client.SubscribeSSE(ctx, "things", nil)
+	_, streamErr := client.SubscribeSSE(ctx, "things", nil)
 
-	assertNoAuthorization(t, received)
+	for _, err := range []error{dataErr, streamErr} {
+		assertNames(t, err, 307, other.URL+"/moved")
+	}
+	assertNothingReceived(t, received)
 }
 
 func TestStreamsNeverCarryTheTokenAcrossOrigins(t *testing.T) {
@@ -263,12 +286,10 @@ func TestStreamsNeverCarryTheTokenAcrossOrigins(t *testing.T) {
 	_, rawErr := client.RawCompletionStream(RawCompletionRequest{})
 	_, progressErr := client.RawCompletionStreamWithProgress(RawCompletionRequest{}, func(string) {})
 
-	assertNoAuthorization(t, received)
 	for _, err := range []error{sseErr, chatErr, rawErr, progressErr} {
-		if err == nil || !strings.Contains(err.Error(), "307") || !strings.Contains(err.Error(), other.URL+"/moved") {
-			t.Errorf("not a refused redirect: %v", err)
-		}
+		assertNames(t, err, 307, other.URL+"/moved")
 	}
+	assertNothingReceived(t, received)
 }
 
 func TestWebSocketUpgradeNeverFollowsARedirect(t *testing.T) {
@@ -278,9 +299,7 @@ func TestWebSocketUpgradeNeverFollowsARedirect(t *testing.T) {
 
 		_, err := redirectTestClient(t, server.URL).ConnectWS()
 
-		if got := received.all(); len(got) != 0 {
-			t.Errorf("%d: the second server received %+v", status, got)
-		}
+		assertNothingReceived(t, received)
 		assertRefused(t, err, status, other)
 		if hits := seen.hits("/api/ws"); hits != 1 {
 			t.Errorf("%d: upgrade route hit %d times", status, hits)
@@ -297,9 +316,7 @@ func TestAdminTokenExchangeNeverFollowsARedirect(t *testing.T) {
 
 		_, err := NewAdminClient(server.URL, redirectAPIKey)
 
-		if got := received.all(); len(got) != 0 {
-			t.Errorf("%d: the second server received %+v", status, got)
-		}
+		assertNothingReceived(t, received)
 		assertRefusedAdmin(t, err, status, other)
 		if hits := seen.hits("/api/auth/token"); hits != 1 {
 			t.Errorf("%d: token route hit %d times", status, hits)
@@ -318,9 +335,7 @@ func TestAdminRegistrationNeverReSendsTheKey(t *testing.T) {
 
 		_, err = admin.CreateAPIKey(CreateAPIKeyRequest{})
 
-		if got := received.all(); len(got) != 0 {
-			t.Errorf("%d: the second server received %+v", status, got)
-		}
+		assertNothingReceived(t, received)
 		assertRefusedAdmin(t, err, status, other)
 		if hits := seen.hits("/api/auth/register"); hits != 1 {
 			t.Errorf("%d: register route hit %d times", status, hits)
@@ -348,7 +363,7 @@ func TestARedirectOnTheSameOriginIsFollowedWithTheToken(t *testing.T) {
 		}
 		for _, request := range seen.all() {
 			if request.path == "/moved" && request.authorization != "Bearer "+redirectToken {
-				t.Errorf("%d: followed without the token: %+v", status, request)
+				t.Errorf("%d: followed without the token", status)
 			}
 		}
 		if seen.hits("/moved") != 1 {
@@ -364,13 +379,11 @@ func TestARedirectToAnotherOriginIsRefusedByNameAndNotRetried(t *testing.T) {
 
 		_, err := redirectTestClient(t, server.URL).ListCollections()
 
-		if got := received.all(); len(got) != 0 {
-			t.Errorf("%d: the second server received %+v", status, got)
-		}
+		assertNothingReceived(t, received)
 		assertRefused(t, err, status, other)
 		var refused *HTTPError
 		if !errors.As(err, &refused) || refused.StatusCode != status {
-			t.Errorf("%d: no status to branch on: %v", status, err)
+			t.Errorf("%d: no status to branch on", status)
 		}
 		if hits := seen.hits("/api/collections"); hits != 1 {
 			t.Errorf("%d: sent %d times", status, hits)
@@ -389,12 +402,35 @@ func TestRedirectNeverFollowsNothing(t *testing.T) {
 	_, streamErr := client.SubscribeSSE(context.Background(), "things", nil)
 
 	for _, err := range []error{dataErr, streamErr} {
-		if err == nil || !strings.Contains(err.Error(), "307") || !strings.Contains(err.Error(), server.URL+"/moved") || !strings.Contains(err.Error(), neverRedirectReason) {
-			t.Errorf("not a refused redirect: %v", err)
+		assertNames(t, err, 307, server.URL+"/moved")
+		if err != nil && !strings.Contains(err.Error(), neverRedirectReason) {
+			t.Error("the refusal does not say why")
 		}
 	}
 	if seen.hits("/moved") != 0 {
 		t.Errorf("followed %d times", seen.hits("/moved"))
+	}
+}
+
+func TestADataRedirectFromHTTPToHTTPSIsRefused(t *testing.T) {
+	var location string
+	server, seen := mockServer(t, func(w http.ResponseWriter, req *http.Request, _ int) {
+		if req.URL.Path == "/api/auth/token" {
+			writeToken(w)
+			return
+		}
+		redirectTo(w, 307, location)
+	})
+	location = strings.Replace(server.URL, "http://", "https://", 1) + "/moved"
+
+	_, err := redirectTestClient(t, server.URL).ListCollections()
+
+	assertNames(t, err, 307, location)
+	if err != nil && !strings.Contains(err.Error(), originRedirectReason) {
+		t.Error("the refusal does not say why")
+	}
+	if seen.hits("/moved") != 0 {
+		t.Error("followed")
 	}
 }
 
@@ -404,7 +440,7 @@ func TestARedirectLoopStopsAfterTen(t *testing.T) {
 	_, err := redirectTestClient(t, server.URL).ListCollections()
 
 	if err == nil || !strings.Contains(err.Error(), countRedirectReason) {
-		t.Errorf("not a refused loop: %v", err)
+		t.Error("not a refused loop")
 	}
 	if hits := seen.hits("/api/collections"); hits != maxRedirects+1 {
 		t.Errorf("sent %d times", hits)
@@ -418,9 +454,10 @@ func TestAnUnreadableRedirectTargetIsNotQuoted(t *testing.T) {
 
 	_, err := NewClient(server.URL, redirectAPIKey)
 
-	if err == nil || !strings.Contains(err.Error(), "unreadable address") || strings.Contains(err.Error(), "hunter2") {
-		t.Errorf("unexpected error: %v", err)
+	if err == nil || !strings.Contains(err.Error(), "unreadable address") {
+		t.Error("the refusal does not say the address cannot be read")
 	}
+	assertNoLeak(t, err, false)
 }
 
 // A redirect of a revocation can echo the path, which names the key.
@@ -435,12 +472,13 @@ func TestAnAdminRefusalDoesNotNameTheKeyInThePath(t *testing.T) {
 
 	err = admin.RevokeAPIKey(doomed)
 
-	if err == nil || !strings.Contains(err.Error(), "307") || strings.Contains(err.Error(), doomed) {
-		t.Errorf("unexpected error: %v", err)
+	if err == nil || !strings.Contains(err.Error(), "307") {
+		t.Error("the refusal does not name the status")
 	}
-	if got := received.all(); len(got) != 0 {
-		t.Errorf("the second server received %+v", got)
+	if err != nil && strings.Contains(err.Error(), doomed) {
+		t.Error("the refusal leaked the key")
 	}
+	assertNothingReceived(t, received)
 }
 
 // The exchange an admin client sends again after a 401 is refused the same way.
@@ -464,9 +502,7 @@ func TestAdminTokenRefreshNamesTheOriginOnly(t *testing.T) {
 	_, err = admin.ListAPIKeys()
 
 	assertRefusedAdmin(t, err, 307, other)
-	if got := received.all(); len(got) != 0 {
-		t.Errorf("the second server received %+v", got)
-	}
+	assertNothingReceived(t, received)
 	if hits := seen.hits("/api/auth/token"); hits != 2 {
 		t.Errorf("token route hit %d times", hits)
 	}
@@ -526,9 +562,7 @@ func TestAWebSocketReconnectStopsAtARedirect(t *testing.T) {
 	if hits := seen.hits("/api/ws"); hits != 2 {
 		t.Errorf("dialed %d times", hits)
 	}
-	if got := received.all(); len(got) != 0 {
-		t.Errorf("the second server received %+v", got)
-	}
+	assertNothingReceived(t, received)
 }
 
 // sameOrigin decides which redirects keep the token, so its normalisation is
