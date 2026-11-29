@@ -140,18 +140,21 @@ not send the refused request again. No other 3xx answer is a success or is sent
 again by that call either. Set the base URL to an address the server answers
 without a redirect.
 
-**A refused write may already have been applied**: the server received the
-request, so do not assume that it was not.
+**A refused write may already have been applied**: when the write itself was
+answered with the redirect, the server received it, so do not assume that it was
+not applied.
 
 A refusal is an `*HTTPError` with the redirect status, or an error wrapping one.
 Its message names the target without user information, query or fragment, or
 says that no address could be read; an `AdminClient` refusal, its token exchange
 included, names the target's origin only, because an admin path can hold a key.
 
-Two cases return no refusal to a caller. A token refresh made ahead of expiry
-that is redirected is logged, the request goes on with the cached token, and a
-later request tries the refresh again. A subscription whose WebSocket reconnect
-is answered with a 3xx closes its channel.
+A call whose token exchange is redirected, a refresh made ahead of expiry
+included, fails with the refusal, and the request waiting for that token is not
+sent. Any other failure of a refresh made ahead of expiry is logged, and the
+request goes on with the cached token. A subscription whose WebSocket reconnect
+is answered with a 3xx, or whose token refresh ahead of that reconnect is
+redirected, closes its channel and returns no error.
 
 ```go
 var refused *ekodb.HTTPError
@@ -163,7 +166,8 @@ if errors.As(err, &refused) && refused.StatusCode == http.StatusPermanentRedirec
 ### Cached token
 
 `CachedToken` returns the token the client holds, and `false` when it holds
-none. It never contacts the server and does not wait for a token exchange in
+none. The token may be near or past its expiry, or already refused by the
+server. It never contacts the server and does not wait for a token exchange in
 flight.
 
 ```go
@@ -173,8 +177,7 @@ if token, ok := client.CachedToken(); ok {
 }
 ```
 
-The token may be near or past its expiry, or already refused by the server. A
-refresh that fails leaves the cache as it was, so the earlier token is still
+A refresh that fails leaves the cache as it was, so the earlier token is still
 returned afterwards, and none is returned when `ClearTokenCache` had emptied the
 cache. `RefreshToken` fetches a new one.
 
