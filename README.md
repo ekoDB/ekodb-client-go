@@ -100,7 +100,6 @@ func main() {
         ShouldRetry: true,              // Enable automatic retries (default: true)
         MaxRetries: 3,                  // Maximum retry attempts (default: 3)
         Timeout:    30 * time.Second,   // Request timeout (default: 30s)
-        RedirectPolicy: ekodb.RedirectSameOrigin, // See Redirects (default)
     })
     if err != nil {
         log.Fatal(err)
@@ -134,32 +133,25 @@ func main() {
 
 ### Redirects
 
-The token exchange sends the API key in its request body, so the client never
-follows a redirect of it. A server or proxy that redirects the token route (for
-example `http` to `https`) yields an error: set `BaseURL` to the address the
-server answers on.
+The client follows no redirect. This covers the token exchange, data requests,
+the streams, `AdminClient` requests and the WebSocket upgrade: a 301, 302, 303,
+307 or 308 answer is refused, nothing is sent to its target, and the call does
+not send the refused request again. No other 3xx answer is a success or is sent
+again by that call either. Set the base URL to an address the server answers
+without a redirect.
 
-`ClientConfig.RedirectPolicy` says what happens to a redirect of any other
-request:
+**A refused write may already have been applied**: the server received the
+request, so do not assume that it was not.
 
-| Policy                         | Behaviour                                                                                                                           |
-| ------------------------------ | ----------------------------------------------------------------------------------------------------------------------------------- |
-| `RedirectSameOrigin` (default) | Follows up to 10 redirects that stay on the origin (scheme, host and port) of the request. A redirect leaving the origin is refused |
-| `RedirectNever`                | Follows no redirect                                                                                                                 |
+A refusal is an `*HTTPError` with the redirect status, or an error wrapping one.
+Its message names the target without user information, query or fragment, or
+says that no address could be read; an `AdminClient` refusal, its token exchange
+included, names the target's origin only, because an admin path can hold a key.
 
-Under `RedirectSameOrigin`, a 301, 302 or 303 answering a request other than
-`GET` or `HEAD` is refused too: following it would send a `GET` without the
-body. The origin has already received the refused request and may have acted on
-it, so do not assume a refused write was not applied. A 307 or 308 keeps the
-method and the body and is followed.
-
-The `AdminClient` never follows a redirect, and a WebSocket upgrade is never
-redirected: a subscription whose reconnect is redirected closes its channel.
-
-A refused redirect is an `*HTTPError` with the redirect status, and it is not
-retried. Its message names the target without user information, query or
-fragment; every `AdminClient` refusal, its token exchange included, names the
-target's origin only, because an admin path can hold a key.
+Two cases return no refusal to a caller. A token refresh made ahead of expiry
+that is redirected is logged, the request goes on with the cached token, and a
+later request tries the refresh again. A subscription whose WebSocket reconnect
+is answered with a 3xx closes its channel.
 
 ```go
 var refused *ekodb.HTTPError
@@ -419,14 +411,14 @@ results, err := client.Find("users", query)
 The calls that act on an existing transaction (`CommitTransaction`,
 `RollbackTransaction`, `CreateSavepoint`, `RollbackToSavepoint` and
 `ReleaseSavepoint`) return an `*HTTPError` on failure: `StatusCode`, the
-server's error text as `Message` (the raw body when it is not the JSON error)
-and the server's retryable flag as `Retryable` (`false` when absent or not a
-boolean). `Retryable == true` means begin a new transaction and run the work
-again. The client never re-sends these calls, whatever the status or flag: a
-failed commit has already discarded its transaction when the server answers, so
-a re-sent commit could only come back 404 and hide the real cause. Only a 401 is
-sent again, once, after refreshing the token. A network error on these calls is
-not retried either.
+server's error text as `Message` (the raw body when it is not the JSON error;
+for a redirect, [the refusal](#redirects)) and the server's retryable flag as
+`Retryable` (`false` when absent or not a boolean). `Retryable == true` means
+begin a new transaction and run the work again. The client never re-sends these
+calls, whatever the status or flag: a failed commit has already discarded its
+transaction when the server answers, so a re-sent commit could only come back
+404 and hide the real cause. Only a 401 is sent again, once, after refreshing
+the token. A network error on these calls is not retried either.
 
 `BeginTransaction` and `GetTransactionStatus` keep the normal retry policy and
 error types: a begin refused with 429 or 503 started no transaction, and a
