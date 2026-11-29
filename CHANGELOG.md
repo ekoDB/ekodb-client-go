@@ -31,16 +31,22 @@ and this project adheres to
   the redirect status, or an error wrapping one, giving the reason
   `redirects are not followed; use an address the server answers without a redirect`;
   nothing is sent to the target and the call does not send the request again.
-  The server has received a refused request and may have acted on it, so a
-  refused write must not be assumed unapplied. Where a server or proxy redirects
-  a route the client uses, set the base URL to an address that answers without a
-  redirect, or remove the redirect (ekoDB/ekodb-client#438).
+  The server has received a request refused for its own redirect and may have
+  acted on it, so a refused write must not be assumed unapplied. Where a server
+  or proxy redirects a route the client uses, set the base URL to an address
+  that answers without a redirect, or remove the redirect
+  (ekoDB/ekodb-client#438).
 - A redirect answer with no `Location`, or one that cannot be read, is refused
   the same way, with its status. Before, an HTTP request answered with no
   `Location` got an ordinary failed status, one answered with an unreadable
   `Location` got a refusal without a status, and a WebSocket upgrade answered
   with either was not reported as a redirect, so a reconnect dialed again
   (ekoDB/ekodb-client#438).
+- A redirected token refresh made ahead of expiry fails the call that needed the
+  token with the refusal, and the waiting request is not sent. Before, the
+  refusal was logged and the request went out with the cached token, which any
+  other failure of that refresh still does. A subscription whose reconnect meets
+  the refusal closes its channel (ekoDB/ekodb-client#438).
 - Any other 3xx answer to the WebSocket upgrade is an `*HTTPError` with its
   status, and ends a subscription's reconnect instead of being dialed again
   (ekoDB/ekodb-client#438).
