@@ -116,8 +116,9 @@ type Client struct {
 	baseURL        string
 	apiKey         string
 	token          string
-	tokenExpiry    int64 // Unix timestamp (seconds) when the cached token expires
-	tokenMu        sync.RWMutex
+	tokenExpiry    int64        // Unix timestamp (seconds) when the cached token expires
+	tokenMu        sync.RWMutex // Held across a token exchange
+	cachedMu       sync.RWMutex // Guards writes of token for CachedToken; never held across a request
 	httpClient     *http.Client // Normal requests (has Timeout)
 	streamClient   *http.Client // SSE streaming (no Timeout, only dial timeout)
 	shouldRetry    bool
@@ -299,7 +300,7 @@ func (c *Client) refreshTokenIfStale(staleToken string) error {
 		return fmt.Errorf("invalid token response")
 	}
 
-	c.token = token
+	c.setToken(token)
 
 	// Extract expiry from JWT payload; fall back to 1 hour if decoding fails
 	if exp, ok := extractJWTExpiry(token); ok {
@@ -351,8 +352,29 @@ func extractJWTExpiry(token string) (int64, bool) {
 func (c *Client) ClearTokenCache() {
 	c.tokenMu.Lock()
 	defer c.tokenMu.Unlock()
-	c.token = ""
+	c.setToken("")
 	c.tokenExpiry = 0
+}
+
+// setToken replaces the cached token. The caller holds tokenMu.
+func (c *Client) setToken(token string) {
+	c.cachedMu.Lock()
+	defer c.cachedMu.Unlock()
+	c.token = token
+}
+
+// CachedToken returns the token the client holds, and false when it holds none.
+// It never contacts the server and does not wait for a token exchange in
+// flight, unlike a request, which refreshes a token about to expire.
+//
+// The token is returned as it is cached: it may be near or past its expiry, or
+// already refused by the server. A refresh that fails leaves the cache as it
+// was, so the earlier token is still returned afterwards, and none is returned
+// when ClearTokenCache had emptied the cache.
+func (c *Client) CachedToken() (string, bool) {
+	c.cachedMu.RLock()
+	defer c.cachedMu.RUnlock()
+	return c.token, c.token != ""
 }
 
 // RefreshToken forces a fresh authentication token to be fetched immediately
