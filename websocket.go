@@ -294,15 +294,14 @@ func (ws *WebSocketClient) connect() error {
 	}
 	conn, resp, err := websocket.DefaultDialer.DialContext(dialCtx, u.String(), header)
 	if err != nil {
-		// The dialer follows no redirect and reports one as a bad handshake.
-		if resp != nil {
-			if target, ok := unfollowedRedirect(resp); ok {
-				// A relative Location is read against the URL that was dialed.
-				if location, parseErr := u.Parse(resp.Header.Get("Location")); parseErr == nil {
-					target = location
-				}
-				err = refusedRedirect(resp.StatusCode, shownTarget(target, false), websocketRedirectReason)
-			}
+		// The dialer follows no redirect and reports any answer but the
+		// upgrade as a bad handshake. A 3xx is returned with its status.
+		switch {
+		case resp == nil:
+		case isRedirect(resp.StatusCode):
+			err = refusedRedirect(resp.StatusCode, u, resp.Header.Get("Location"), false)
+		case resp.StatusCode/100 == 3:
+			err = &HTTPError{StatusCode: resp.StatusCode, Message: "the server did not accept the WebSocket upgrade"}
 		}
 		return fmt.Errorf("websocket connection failed: %w", err)
 	}
@@ -401,8 +400,7 @@ func (ws *WebSocketClient) reconnect() {
 		}
 
 		if err := ws.connect(); err != nil {
-			// A refused redirect is the server's answer: dialing again would
-			// only be redirected again.
+			// A 3xx is the server's answer: the upgrade is not sent again.
 			var refused *HTTPError
 			if errors.As(err, &refused) {
 				ws.abandonSubscriptions(err)

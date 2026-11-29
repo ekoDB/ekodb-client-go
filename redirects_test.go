@@ -7,7 +7,6 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
-	"net/url"
 	"strings"
 	"sync"
 	"testing"
@@ -19,7 +18,12 @@ import (
 const (
 	redirectAPIKey = "mock-api-key"
 	redirectToken  = "mock-bearer-token"
+	// The reason every refused redirect gives, word for word.
+	refusalReason = "redirects are not followed; use an address the server answers without a redirect"
+	doomedKey     = "a-key-to-revoke"
 )
+
+var redirectStatuses = []int{301, 302, 303, 307, 308}
 
 // seenRequest is one request as a mock server received it.
 type seenRequest struct {
@@ -91,25 +95,9 @@ func targetWithSecrets(server *httptest.Server) string {
 	return strings.Replace(server.URL, "http://", "http://someone:hunter2@", 1) + "/moved?q=query-secret#fragment-secret"
 }
 
-// assertNames fails when an error does not name the status and the target. No
-// message is printed: it may hold the secret the test is about.
-func assertNames(t *testing.T, err error, status int, target string) {
-	t.Helper()
-	if err == nil {
-		t.Errorf("%d: expected a refused redirect, got no error", status)
-		return
-	}
-	if !strings.Contains(err.Error(), fmt.Sprint(status)) {
-		t.Errorf("%d: the refusal does not name the status", status)
-	}
-	if !strings.Contains(err.Error(), target) {
-		t.Errorf("%d: the refusal does not name the target", status)
-	}
-}
-
 // assertNoLeak names the kind of a leaked secret only: neither the secret nor
 // the message is printed.
-func assertNoLeak(t *testing.T, err error, pathToo bool) {
+func assertNoLeak(t *testing.T, name string, err error, pathToo bool) {
 	t.Helper()
 	if err == nil {
 		return
@@ -123,30 +111,29 @@ func assertNoLeak(t *testing.T, err error, pathToo bool) {
 	}
 	if pathToo {
 		secrets["path"] = "/moved"
+		secrets["key in the request path"] = doomedKey
 	}
 	for kind, secret := range secrets {
 		if strings.Contains(err.Error(), secret) {
-			t.Errorf("the refusal leaked the %s", kind)
+			t.Errorf("%s: the refusal leaked the %s", name, kind)
 		}
 	}
 }
 
-func assertRefused(t *testing.T, err error, status int, target *httptest.Server) {
-	t.Helper()
-	assertNames(t, err, status, target.URL+"/moved")
-	assertNoLeak(t, err, false)
-}
-
-// assertRefusedAdmin checks an admin refusal, which names the target's origin
-// and no path: an admin path can name a key.
-func assertRefusedAdmin(t *testing.T, err error, status int, target *httptest.Server) {
+// assertRefusal checks that an error is, or wraps, the refusal of a redirect
+// with this status to the target as shown. No message is printed: it may hold
+// the secret a test is about.
+func assertRefusal(t *testing.T, name string, err error, status int, shown string) {
 	t.Helper()
 	var refused *HTTPError
 	if !errors.As(err, &refused) || refused.StatusCode != status {
-		t.Errorf("%d: not a refused redirect with that status", status)
+		t.Errorf("%s: not a refused redirect with that status", name)
+		return
 	}
-	assertNames(t, err, status, target.URL+":")
-	assertNoLeak(t, err, true)
+	want := fmt.Sprintf("refused to follow a redirect (HTTP %d) to %s: %s", status, shown, refusalReason)
+	if refused.Message != want || !strings.Contains(err.Error(), want) {
+		t.Errorf("%s: the refusal does not name the status, the target and the reason", name)
+	}
 }
 
 // assertNothingReceived fails when a server was asked at all, printing no
@@ -167,435 +154,411 @@ func redirectTestClient(t *testing.T, baseURL string) *Client {
 	return client
 }
 
-// redirectingData serves a token and redirects every other route.
-func redirectingData(t *testing.T, status int, location string) (*httptest.Server, *recorder) {
-	return mockServer(t, func(w http.ResponseWriter, req *http.Request, _ int) {
-		if req.URL.Path == "/api/auth/token" {
-			writeToken(w)
-			return
-		}
-		redirectTo(w, status, location)
+func redirectTestAdmin(t *testing.T, baseURL string) *AdminClient {
+	t.Helper()
+	admin, err := NewAdminClient(baseURL, redirectAPIKey)
+	if err != nil {
+		t.Fatalf("admin: %v", err)
+	}
+	return admin
+}
+
+// requestPath is one public way to a request that a server redirects.
+type requestPath struct {
+	name string
+	// route is the path whose request is redirected, once it has given the
+	// answers in before.
+	route  string
+	before []int
+	admin  bool
+	call   func(t *testing.T, baseURL string) error
+}
+
+func onClient(use func(c *Client) error) func(*testing.T, string) error {
+	return func(t *testing.T, baseURL string) error {
+		return use(redirectTestClient(t, baseURL))
+	}
+}
+
+func onAdmin(use func(a *AdminClient) error) func(*testing.T, string) error {
+	return func(t *testing.T, baseURL string) error {
+		return use(redirectTestAdmin(t, baseURL))
+	}
+}
+
+func subscribeSSE(c *Client) error {
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	_, err := c.SubscribeSSE(ctx, "things", nil)
+	return err
+}
+
+func rawStream(c *Client) error {
+	_, err := c.RawCompletionStream(RawCompletionRequest{Message: "hi"})
+	return err
+}
+
+func progressStream(c *Client) error {
+	_, err := c.RawCompletionStreamWithProgress(RawCompletionRequest{Message: "hi"}, func(string) {})
+	return err
+}
+
+func chatStream(c *Client) error {
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	_, err := c.ChatMessageStream(ctx, "chat", ChatMessageRequest{Message: "hi"})
+	return err
+}
+
+func listCollections(c *Client) error {
+	_, err := c.ListCollections()
+	return err
+}
+
+func listKeys(a *AdminClient) error {
+	_, err := a.ListAPIKeys()
+	return err
+}
+
+// withoutToken runs a stream on a client that has to fetch a token first.
+func withoutToken(stream func(c *Client) error) func(*testing.T, string) error {
+	return onClient(func(c *Client) error {
+		c.ClearTokenCache()
+		return stream(c)
 	})
 }
 
-var allRedirects = []int{301, 302, 303, 307, 308}
+const tokenRoute = "/api/auth/token"
 
-func TestTokenExchangeNeverFollowsARedirect(t *testing.T) {
-	for _, status := range allRedirects {
-		other, received := otherServer(t)
-		server, seen := mockServer(t, func(w http.ResponseWriter, _ *http.Request, _ int) {
-			redirectTo(w, status, targetWithSecrets(other))
-		})
+var requestPaths = []requestPath{
+	// The token exchange, at construction and on every refresh.
+	{name: "NewClient", route: tokenRoute, call: func(_ *testing.T, baseURL string) error {
+		_, err := NewClient(baseURL, redirectAPIKey)
+		return err
+	}},
+	{name: "NewAdminClient", route: tokenRoute, admin: true, call: func(_ *testing.T, baseURL string) error {
+		_, err := NewAdminClient(baseURL, redirectAPIKey)
+		return err
+	}},
+	{name: "RefreshToken", route: tokenRoute, before: []int{200}, call: onClient(func(c *Client) error {
+		_, err := c.RefreshToken()
+		return err
+	})},
+	{name: "refresh after a 401", route: tokenRoute, before: []int{200}, call: onClient(listCollections)},
+	{name: "admin refresh after a 401", route: tokenRoute, before: []int{200}, admin: true, call: onAdmin(listKeys)},
+	{name: "token for SubscribeSSE", route: tokenRoute, before: []int{200}, call: withoutToken(subscribeSSE)},
+	{name: "token for RawCompletionStream", route: tokenRoute, before: []int{200}, call: withoutToken(rawStream)},
+	{name: "token for RawCompletionStreamWithProgress", route: tokenRoute, before: []int{200}, call: withoutToken(progressStream)},
+	{name: "token for ChatMessageStream", route: tokenRoute, before: []int{200}, call: withoutToken(chatStream)},
 
-		_, err := NewClient(server.URL, redirectAPIKey)
+	// Data requests.
+	{name: "ListCollections", route: "/api/collections", call: onClient(listCollections)},
+	{name: "Insert", route: "/api/insert/things", call: onClient(func(c *Client) error {
+		_, err := c.Insert("things", Record{"name": "a"})
+		return err
+	})},
+	{name: "Find", route: "/api/find/things", call: onClient(func(c *Client) error {
+		_, err := c.Find("things", NewQueryBuilder().Eq("name", "a").Limit(1).Build())
+		return err
+	})},
+	{name: "Update", route: "/api/update/things/a", call: onClient(func(c *Client) error {
+		_, err := c.Update("things", "a", Record{"name": "b"})
+		return err
+	})},
+	{name: "ToggleForgottenMessage", route: "/api/chat/chat/messages/m/forgotten", call: onClient(func(c *Client) error {
+		return c.ToggleForgottenMessage("chat", "m", true)
+	})},
+	{name: "Delete", route: "/api/delete/things/a", call: onClient(func(c *Client) error {
+		return c.Delete("things", "a")
+	})},
+	{name: "CommitTransaction", route: "/api/transactions/tx/commit", call: onClient(func(c *Client) error {
+		return c.CommitTransaction("tx")
+	})},
 
-		assertNothingReceived(t, received)
-		assertRefused(t, err, status, other)
-		if hits := seen.hits("/api/auth/token"); hits != 1 {
-			t.Errorf("%d: token route hit %d times", status, hits)
+	// Calls that read some failures as an answer: a redirect is not one.
+	{name: "Upsert", route: "/api/find/things/a", call: onClient(func(c *Client) error {
+		_, err := c.Upsert("things", "a", Record{"name": "a"})
+		return err
+	})},
+	{name: "Exists", route: "/api/find/things/a", call: onClient(func(c *Client) error {
+		_, err := c.Exists("things", "a")
+		return err
+	})},
+	{name: "ExecuteTool", route: "/api/chat/tools/execute", call: onClient(func(c *Client) error {
+		_, err := c.ExecuteTool("tool", nil, "chat")
+		return err
+	})},
+	{name: "Health", route: "/api/health", call: onClient(func(c *Client) error {
+		return c.Health()
+	})},
+
+	// Requests sent again.
+	{name: "retry after a 401", route: "/api/collections", before: []int{401}, call: onClient(listCollections)},
+	{name: "retry after a 429", route: "/api/collections", before: []int{429}, call: onClient(listCollections)},
+
+	// Streams.
+	{name: "SubscribeSSE", route: "/api/subscribe/things", call: onClient(subscribeSSE)},
+	{name: "RawCompletionStream", route: "/api/chat/complete/stream", call: onClient(rawStream)},
+	{name: "RawCompletionStreamWithProgress", route: "/api/chat/complete/stream", call: onClient(progressStream)},
+	{name: "ChatMessageStream", route: "/api/chat/chat/messages/stream", call: onClient(chatStream)},
+
+	// Admin requests.
+	{name: "ListAPIKeys", route: "/api/auth/keys", admin: true, call: onAdmin(listKeys)},
+	{name: "admin retry after a 401", route: "/api/auth/keys", before: []int{401}, admin: true, call: onAdmin(listKeys)},
+	{name: "CreateAPIKey", route: "/api/auth/register", admin: true, call: onAdmin(func(a *AdminClient) error {
+		_, err := a.CreateAPIKey(CreateAPIKeyRequest{})
+		return err
+	})},
+	{name: "RevokeAPIKey", route: "/api/auth/keys/" + doomedKey, admin: true, call: onAdmin(func(a *AdminClient) error {
+		return a.RevokeAPIKey(doomedKey)
+	})},
+	{name: "permission route probe", route: "/api/auth/keys/me/permissions", admin: true, call: onAdmin(func(a *AdminClient) error {
+		_, err := a.UsesKeyPermissionRoutes()
+		return err
+	})},
+	{name: "legacy permission update", route: "/api/auth/permissions", admin: true, call: onAdmin(func(a *AdminClient) error {
+		_, err := a.LegacyUpdateAPIKeyCollectionPermissions(LegacyUpdateAPIKeyCollectionPermissionsRequest{APIKey: "key", Collection: "things", Read: true})
+		return err
+	})},
+
+	// The WebSocket upgrade.
+	{name: "ConnectWS", route: "/api/ws", call: onClient(func(c *Client) error {
+		socket, err := c.ConnectWS()
+		if err == nil {
+			_ = socket.Close()
+		}
+		return err
+	})},
+}
+
+// serveRequestPath answers path.route with the answers in path.before, then with
+// status and the Location. Any other route answers what the way there needs.
+func serveRequestPath(t *testing.T, path requestPath, status int, location *string) (*httptest.Server, *recorder) {
+	return mockServer(t, func(w http.ResponseWriter, req *http.Request, earlier int) {
+		switch {
+		case req.URL.Path == path.route && earlier >= len(path.before):
+			redirectTo(w, status, *location)
+		case req.URL.Path == path.route && path.before[earlier] != http.StatusOK:
+			w.Header().Set("Retry-After", "0")
+			w.WriteHeader(path.before[earlier])
+		case req.URL.Path == tokenRoute:
+			writeToken(w)
+		// A server without the key-addressed permission routes.
+		case req.URL.Path == "/api/auth/keys/me/permissions":
+			w.WriteHeader(http.StatusNotFound)
+		case req.URL.Path == "/api/health":
+			_, _ = w.Write([]byte(`{"version":"0.79.2"}`))
+		default:
+			w.WriteHeader(http.StatusUnauthorized)
+		}
+	})
+}
+
+func TestNoRequestFollowsARedirect(t *testing.T) {
+	for _, path := range requestPaths {
+		for _, status := range redirectStatuses {
+			for _, origin := range []string{"same origin", "other origin"} {
+				name := fmt.Sprintf("%s %d %s", path.name, status, origin)
+				var location string
+				server, seen := serveRequestPath(t, path, status, &location)
+				target, received := server, seen
+				if origin == "other origin" {
+					target, received = otherServer(t)
+				}
+				location = targetWithSecrets(target)
+
+				err := path.call(t, server.URL)
+
+				if got := received.hits("/moved"); got != 0 {
+					t.Errorf("%s: the target was asked %d times", name, got)
+				}
+				if origin == "other origin" {
+					assertNothingReceived(t, received)
+				}
+				shown := target.URL + "/moved"
+				if path.admin {
+					shown = target.URL
+				}
+				assertRefusal(t, name, err, status, shown)
+				assertNoLeak(t, name, err, path.admin)
+				if got, want := seen.hits(path.route), len(path.before)+1; got != want {
+					t.Errorf("%s: the route was asked %d times, want %d", name, got, want)
+				}
+			}
 		}
 	}
 }
 
-func TestTokenRefreshAfter401NeverFollowsARedirect(t *testing.T) {
-	for _, status := range []int{307, 308} {
+// A redirect that names no address, one that cannot be read or one without a
+// host is refused with its status all the same.
+func TestARedirectWithoutAReadableTargetIsRefused(t *testing.T) {
+	targets := map[string]string{
+		"":                            "no address",
+		"http://someone:hunter2@[::1": "an unreadable address",
+		"mailto:someone@example.com":  "a mailto: address",
+	}
+	for _, path := range requestPaths {
+		for _, status := range redirectStatuses {
+			for location, shown := range targets {
+				name := fmt.Sprintf("%s %d %s", path.name, status, shown)
+				server, seen := serveRequestPath(t, path, status, &location)
+
+				err := path.call(t, server.URL)
+
+				assertRefusal(t, name, err, status, shown)
+				assertNoLeak(t, name, err, path.admin)
+				if got, want := seen.hits(path.route), len(path.before)+1; got != want {
+					t.Errorf("%s: the route was asked %d times, want %d", name, got, want)
+				}
+			}
+		}
+	}
+}
+
+// No other 3xx status is followed either: each is a failure that the call does
+// not send again.
+func TestNoOther3xxAnswerIsASuccessOrSentAgain(t *testing.T) {
+	for _, path := range requestPaths {
+		for _, status := range []int{300, 304, 305, 306} {
+			name := fmt.Sprintf("%s %d", path.name, status)
+			other, received := otherServer(t)
+			location := other.URL + "/moved"
+			server, seen := serveRequestPath(t, path, status, &location)
+
+			err := path.call(t, server.URL)
+
+			if err == nil {
+				t.Errorf("%s: reported as success", name)
+			}
+			assertNothingReceived(t, received)
+			if got, want := seen.hits(path.route), len(path.before)+1; got != want {
+				t.Errorf("%s: the route was asked %d times, want %d", name, got, want)
+			}
+		}
+	}
+}
+
+func TestAWebSocketUpgradeAnsweredWithAny3xxHasItsStatus(t *testing.T) {
+	for _, status := range []int{300, 304, 305, 306} {
+		server, _ := mockServer(t, func(w http.ResponseWriter, req *http.Request, _ int) {
+			if req.URL.Path == tokenRoute {
+				writeToken(w)
+				return
+			}
+			w.WriteHeader(status)
+		})
+
+		_, err := redirectTestClient(t, server.URL).ConnectWS()
+
+		var refused *HTTPError
+		if !errors.As(err, &refused) || refused.StatusCode != status {
+			t.Errorf("%d: no status to branch on", status)
+		}
+	}
+}
+
+// A refresh made ahead of expiry follows no redirect either. It fails like any
+// other such refresh, and the request goes on with the cached token.
+func TestARedirectedRefreshAheadOfExpiryKeepsTheCachedToken(t *testing.T) {
+	expiring := makeTestJWT(map[string]interface{}{"exp": time.Now().Add(30 * time.Second).Unix()})
+	for _, status := range redirectStatuses {
 		other, received := otherServer(t)
 		server, seen := mockServer(t, func(w http.ResponseWriter, req *http.Request, earlier int) {
 			switch {
-			case req.URL.Path != "/api/auth/token":
-				w.WriteHeader(http.StatusUnauthorized)
+			case req.URL.Path != tokenRoute:
+				_, _ = w.Write([]byte(`{"collections":["things"]}`))
 			case earlier == 0:
-				writeToken(w)
+				_, _ = fmt.Fprintf(w, `{"token":%q}`, expiring)
 			default:
 				redirectTo(w, status, targetWithSecrets(other))
 			}
 		})
 
-		_, err := redirectTestClient(t, server.URL).ListCollections()
+		err := listCollections(redirectTestClient(t, server.URL))
 
-		assertNothingReceived(t, received)
-		assertRefused(t, err, status, other)
-		if hits := seen.hits("/api/auth/token"); hits != 2 {
-			t.Errorf("%d: token route hit %d times", status, hits)
-		}
-	}
-}
-
-func TestDataRequestNeverCarriesTheTokenToAnotherPort(t *testing.T) {
-	for _, status := range []int{307, 308} {
-		other, received := otherServer(t)
-		server, _ := redirectingData(t, status, other.URL+"/moved")
-
-		_, err := redirectTestClient(t, server.URL).ListCollections()
-
-		assertNames(t, err, status, other.URL+"/moved")
-		assertNothingReceived(t, received)
-	}
-}
-
-func TestDataRequestNeverCarriesTheTokenToAnotherHost(t *testing.T) {
-	other, received := otherServer(t)
-	location := strings.Replace(other.URL, "127.0.0.1", "localhost", 1) + "/moved"
-	server, _ := redirectingData(t, 307, location)
-
-	_, err := redirectTestClient(t, server.URL).ListCollections()
-
-	assertNames(t, err, 307, location)
-	assertNothingReceived(t, received)
-}
-
-// An https server that redirects to http on the same host must not have the
-// token sent on in the clear.
-func TestDataRequestNeverCarriesTheTokenFromHTTPSToHTTP(t *testing.T) {
-	other, received := otherServer(t)
-	secure := httptest.NewTLSServer((&recorder{}).wrap(func(w http.ResponseWriter, req *http.Request, _ int) {
-		if req.URL.Path == "/api/auth/token" {
-			writeToken(w)
-			return
-		}
-		redirectTo(w, 307, other.URL+"/moved")
-	}))
-	t.Cleanup(secure.Close)
-	client := newUninitializedClient(ClientConfig{BaseURL: secure.URL, APIKey: redirectAPIKey, Format: JSON})
-	client.httpClient.Transport = secure.Client().Transport
-	client.streamClient.Transport = secure.Client().Transport
-	if err := client.refreshToken(); err != nil {
-		t.Fatalf("token: %v", err)
-	}
-
-	_, dataErr := client.ListCollections()
-	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
-	defer cancel()
-	_, streamErr := client.SubscribeSSE(ctx, "things", nil)
-
-	for _, err := range []error{dataErr, streamErr} {
-		assertNames(t, err, 307, other.URL+"/moved")
-	}
-	assertNothingReceived(t, received)
-}
-
-func TestStreamsNeverCarryTheTokenAcrossOrigins(t *testing.T) {
-	other, received := otherServer(t)
-	server, _ := redirectingData(t, 307, other.URL+"/moved")
-	client := redirectTestClient(t, server.URL)
-	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
-	defer cancel()
-
-	_, sseErr := client.SubscribeSSE(ctx, "things", nil)
-	_, chatErr := client.ChatMessageStream(ctx, "chat", ChatMessageRequest{Message: "hi"})
-	_, rawErr := client.RawCompletionStream(RawCompletionRequest{})
-	_, progressErr := client.RawCompletionStreamWithProgress(RawCompletionRequest{}, func(string) {})
-
-	for _, err := range []error{sseErr, chatErr, rawErr, progressErr} {
-		assertNames(t, err, 307, other.URL+"/moved")
-	}
-	assertNothingReceived(t, received)
-}
-
-func TestWebSocketUpgradeNeverFollowsARedirect(t *testing.T) {
-	for _, status := range []int{307, 308} {
-		other, received := otherServer(t)
-		server, seen := redirectingData(t, status, targetWithSecrets(other))
-
-		_, err := redirectTestClient(t, server.URL).ConnectWS()
-
-		assertNothingReceived(t, received)
-		assertRefused(t, err, status, other)
-		if hits := seen.hits("/api/ws"); hits != 1 {
-			t.Errorf("%d: upgrade route hit %d times", status, hits)
-		}
-	}
-}
-
-func TestAdminTokenExchangeNeverFollowsARedirect(t *testing.T) {
-	for _, status := range []int{307, 308} {
-		other, received := otherServer(t)
-		server, seen := mockServer(t, func(w http.ResponseWriter, _ *http.Request, _ int) {
-			redirectTo(w, status, targetWithSecrets(other))
-		})
-
-		_, err := NewAdminClient(server.URL, redirectAPIKey)
-
-		assertNothingReceived(t, received)
-		assertRefusedAdmin(t, err, status, other)
-		if hits := seen.hits("/api/auth/token"); hits != 1 {
-			t.Errorf("%d: token route hit %d times", status, hits)
-		}
-	}
-}
-
-func TestAdminRegistrationNeverReSendsTheKey(t *testing.T) {
-	for _, status := range []int{307, 308} {
-		other, received := otherServer(t)
-		server, seen := redirectingData(t, status, targetWithSecrets(other))
-		admin, err := NewAdminClient(server.URL, redirectAPIKey)
 		if err != nil {
-			t.Fatalf("admin: %v", err)
+			t.Errorf("%d: %v", status, err)
 		}
-
-		_, err = admin.CreateAPIKey(CreateAPIKeyRequest{})
-
 		assertNothingReceived(t, received)
-		assertRefusedAdmin(t, err, status, other)
-		if hits := seen.hits("/api/auth/register"); hits != 1 {
-			t.Errorf("%d: register route hit %d times", status, hits)
-		}
-	}
-}
-
-func TestARedirectOnTheSameOriginIsFollowedWithTheToken(t *testing.T) {
-	for _, status := range allRedirects {
-		server, seen := mockServer(t, func(w http.ResponseWriter, req *http.Request, _ int) {
-			switch req.URL.Path {
-			case "/api/auth/token":
-				writeToken(w)
-			case "/moved":
-				_, _ = w.Write([]byte(`{"collections":["things"]}`))
-			default:
-				redirectTo(w, status, "/moved")
-			}
-		})
-
-		collections, err := redirectTestClient(t, server.URL).ListCollections()
-
-		if err != nil || len(collections) != 1 || collections[0] != "things" {
-			t.Errorf("%d: %v, %v", status, collections, err)
+		if got := seen.hits(tokenRoute); got != 2 {
+			t.Errorf("%d: token route hit %d times", status, got)
 		}
 		for _, request := range seen.all() {
-			if request.path == "/moved" && request.authorization != "Bearer "+redirectToken {
-				t.Errorf("%d: followed without the token", status)
+			if request.path == "/api/collections" && request.authorization != "Bearer "+expiring {
+				t.Errorf("%d: not sent with the cached token", status)
 			}
-		}
-		if seen.hits("/moved") != 1 {
-			t.Errorf("%d: followed %d times", status, seen.hits("/moved"))
 		}
 	}
 }
 
-func TestARedirectToAnotherOriginIsRefusedByNameAndNotRetried(t *testing.T) {
-	for _, status := range allRedirects {
+// A subscription whose reconnect is answered with a 3xx ends: it is not dialed
+// again.
+func TestAWebSocketReconnectStopsAtA3xx(t *testing.T) {
+	type answer struct {
+		status   int
+		location bool
+	}
+	answers := []answer{{300, false}, {304, false}}
+	for _, status := range redirectStatuses {
+		answers = append(answers, answer{status, true}, answer{status, false})
+	}
+	for _, next := range answers {
+		name := fmt.Sprintf("%d location=%v", next.status, next.location)
 		other, received := otherServer(t)
-		server, seen := redirectingData(t, status, targetWithSecrets(other))
+		upgrader := websocket.Upgrader{}
+		server, seen := mockServer(t, func(w http.ResponseWriter, req *http.Request, earlier int) {
+			switch {
+			case req.URL.Path == tokenRoute:
+				writeToken(w)
+			case earlier > 0:
+				if next.location {
+					w.Header().Set("Location", other.URL+"/moved")
+				}
+				w.WriteHeader(next.status)
+			default:
+				conn, err := upgrader.Upgrade(w, req, nil)
+				if err != nil {
+					return
+				}
+				defer func() { _ = conn.Close() }()
+				// The Hello, answered so the client does not wait for a Welcome.
+				if _, _, err := conn.ReadMessage(); err != nil {
+					return
+				}
+				_ = conn.WriteJSON(map[string]any{"type": "Welcome", "payload": map[string]any{"format": "json"}})
+				var subscribe struct {
+					MessageID string `json:"messageId"`
+				}
+				if err := conn.ReadJSON(&subscribe); err != nil {
+					return
+				}
+				_ = conn.WriteJSON(map[string]any{"type": "Success", "messageId": subscribe.MessageID, "payload": map[string]any{}})
+				// Dropped once the subscription is acknowledged.
+				time.Sleep(50 * time.Millisecond)
+			}
+		})
+		socket, err := redirectTestClient(t, server.URL).ConnectWS()
+		if err != nil {
+			t.Fatalf("%s: connect: %v", name, err)
+		}
+		notifications, err := socket.Subscribe("things")
+		if err != nil {
+			t.Fatalf("%s: subscribe: %v", name, err)
+		}
 
-		_, err := redirectTestClient(t, server.URL).ListCollections()
-
+		select {
+		case _, open := <-notifications:
+			if open {
+				t.Errorf("%s: unexpected notification", name)
+			}
+		case <-time.After(2 * time.Second):
+			t.Errorf("%s: the subscription was left waiting", name)
+		}
+		time.Sleep(500 * time.Millisecond)
+		if hits := seen.hits("/api/ws"); hits != 2 {
+			t.Errorf("%s: dialed %d times", name, hits)
+		}
 		assertNothingReceived(t, received)
-		assertRefused(t, err, status, other)
-		var refused *HTTPError
-		if !errors.As(err, &refused) || refused.StatusCode != status {
-			t.Errorf("%d: no status to branch on", status)
-		}
-		if hits := seen.hits("/api/collections"); hits != 1 {
-			t.Errorf("%d: sent %d times", status, hits)
-		}
-	}
-}
-
-func TestRedirectNeverFollowsNothing(t *testing.T) {
-	server, seen := redirectingData(t, 307, "/moved")
-	client, err := NewClientWithConfig(ClientConfig{BaseURL: server.URL, APIKey: redirectAPIKey, Format: JSON, RedirectPolicy: RedirectNever})
-	if err != nil {
-		t.Fatalf("client: %v", err)
-	}
-
-	_, dataErr := client.ListCollections()
-	_, streamErr := client.SubscribeSSE(context.Background(), "things", nil)
-
-	for _, err := range []error{dataErr, streamErr} {
-		assertNames(t, err, 307, server.URL+"/moved")
-		if err != nil && !strings.Contains(err.Error(), neverRedirectReason) {
-			t.Error("the refusal does not say why")
-		}
-	}
-	if seen.hits("/moved") != 0 {
-		t.Errorf("followed %d times", seen.hits("/moved"))
-	}
-}
-
-func TestADataRedirectFromHTTPToHTTPSIsRefused(t *testing.T) {
-	var location string
-	server, seen := mockServer(t, func(w http.ResponseWriter, req *http.Request, _ int) {
-		if req.URL.Path == "/api/auth/token" {
-			writeToken(w)
-			return
-		}
-		redirectTo(w, 307, location)
-	})
-	location = strings.Replace(server.URL, "http://", "https://", 1) + "/moved"
-
-	_, err := redirectTestClient(t, server.URL).ListCollections()
-
-	assertNames(t, err, 307, location)
-	if err != nil && !strings.Contains(err.Error(), originRedirectReason) {
-		t.Error("the refusal does not say why")
-	}
-	if seen.hits("/moved") != 0 {
-		t.Error("followed")
-	}
-}
-
-func TestARedirectLoopStopsAfterTen(t *testing.T) {
-	server, seen := redirectingData(t, 307, "/api/collections")
-
-	_, err := redirectTestClient(t, server.URL).ListCollections()
-
-	if err == nil || !strings.Contains(err.Error(), countRedirectReason) {
-		t.Error("not a refused loop")
-	}
-	if hits := seen.hits("/api/collections"); hits != maxRedirects+1 {
-		t.Errorf("sent %d times", hits)
-	}
-}
-
-func TestAnUnreadableRedirectTargetIsNotQuoted(t *testing.T) {
-	server, _ := mockServer(t, func(w http.ResponseWriter, _ *http.Request, _ int) {
-		redirectTo(w, 307, "http://someone:hunter2@[::1")
-	})
-
-	_, err := NewClient(server.URL, redirectAPIKey)
-
-	if err == nil || !strings.Contains(err.Error(), "unreadable address") {
-		t.Error("the refusal does not say the address cannot be read")
-	}
-	assertNoLeak(t, err, false)
-}
-
-// A redirect of a revocation can echo the path, which names the key.
-func TestAnAdminRefusalDoesNotNameTheKeyInThePath(t *testing.T) {
-	const doomed = "a-key-to-revoke"
-	other, received := otherServer(t)
-	server, _ := redirectingData(t, 307, other.URL+"/api/auth/keys/"+doomed)
-	admin, err := NewAdminClient(server.URL, redirectAPIKey)
-	if err != nil {
-		t.Fatalf("admin: %v", err)
-	}
-
-	err = admin.RevokeAPIKey(doomed)
-
-	if err == nil || !strings.Contains(err.Error(), "307") {
-		t.Error("the refusal does not name the status")
-	}
-	if err != nil && strings.Contains(err.Error(), doomed) {
-		t.Error("the refusal leaked the key")
-	}
-	assertNothingReceived(t, received)
-}
-
-// The exchange an admin client sends again after a 401 is refused the same way.
-func TestAdminTokenRefreshNamesTheOriginOnly(t *testing.T) {
-	other, received := otherServer(t)
-	server, seen := mockServer(t, func(w http.ResponseWriter, req *http.Request, earlier int) {
-		switch {
-		case req.URL.Path != "/api/auth/token":
-			w.WriteHeader(http.StatusUnauthorized)
-		case earlier == 0:
-			writeToken(w)
-		default:
-			redirectTo(w, 307, targetWithSecrets(other))
-		}
-	})
-	admin, err := NewAdminClient(server.URL, redirectAPIKey)
-	if err != nil {
-		t.Fatalf("admin: %v", err)
-	}
-
-	_, err = admin.ListAPIKeys()
-
-	assertRefusedAdmin(t, err, 307, other)
-	assertNothingReceived(t, received)
-	if hits := seen.hits("/api/auth/token"); hits != 2 {
-		t.Errorf("token route hit %d times", hits)
-	}
-}
-
-// A subscription whose reconnect is redirected ends: it is not dialed again.
-func TestAWebSocketReconnectStopsAtARedirect(t *testing.T) {
-	other, received := otherServer(t)
-	upgrader := websocket.Upgrader{}
-	server, seen := mockServer(t, func(w http.ResponseWriter, req *http.Request, earlier int) {
-		switch {
-		case req.URL.Path == "/api/auth/token":
-			writeToken(w)
-		case earlier > 0:
-			redirectTo(w, 307, other.URL+"/moved")
-		default:
-			conn, err := upgrader.Upgrade(w, req, nil)
-			if err != nil {
-				return
-			}
-			defer func() { _ = conn.Close() }()
-			// The Hello, answered so the client does not wait for a Welcome.
-			if _, _, err := conn.ReadMessage(); err != nil {
-				return
-			}
-			_ = conn.WriteJSON(map[string]any{"type": "Welcome", "payload": map[string]any{"format": "json"}})
-			var subscribe struct {
-				MessageID string `json:"messageId"`
-			}
-			if err := conn.ReadJSON(&subscribe); err != nil {
-				return
-			}
-			_ = conn.WriteJSON(map[string]any{"type": "Success", "messageId": subscribe.MessageID, "payload": map[string]any{}})
-			// Dropped once the subscription is acknowledged.
-			time.Sleep(50 * time.Millisecond)
-		}
-	})
-	socket, err := redirectTestClient(t, server.URL).ConnectWS()
-	if err != nil {
-		t.Fatalf("connect: %v", err)
-	}
-	defer func() { _ = socket.Close() }()
-	notifications, err := socket.Subscribe("things")
-	if err != nil {
-		t.Fatalf("subscribe: %v", err)
-	}
-
-	select {
-	case _, open := <-notifications:
-		if open {
-			t.Fatal("unexpected notification")
-		}
-	case <-time.After(5 * time.Second):
-		t.Fatal("the subscription was left waiting")
-	}
-	time.Sleep(time.Second)
-	if hits := seen.hits("/api/ws"); hits != 2 {
-		t.Errorf("dialed %d times", hits)
-	}
-	assertNothingReceived(t, received)
-}
-
-// sameOrigin decides which redirects keep the token, so its normalisation is
-// pinned: a default port written or left out, an IPv6 literal, and the case of
-// the scheme and host.
-func TestSameOrigin(t *testing.T) {
-	at := func(scheme, host string) *url.URL { return &url.URL{Scheme: scheme, Host: host} }
-	for _, test := range []struct {
-		name string
-		a, b *url.URL
-		same bool
-	}{
-		{"http default port written", at("http", "db.example"), at("http", "db.example:80"), true},
-		{"https default port written", at("https", "db.example:443"), at("https", "db.example"), true},
-		{"the other scheme's default port", at("http", "db.example"), at("http", "db.example:443"), false},
-		{"a different port", at("https", "db.example"), at("https", "db.example:8443"), false},
-		{"a different scheme on one port", at("https", "db.example:8443"), at("http", "db.example:8443"), false},
-		{"https to http", at("https", "db.example"), at("http", "db.example"), false},
-		{"IPv6 default port written", at("http", "[::1]"), at("http", "[::1]:80"), true},
-		{"IPv6 one port", at("http", "[::1]:8080"), at("http", "[::1]:8080"), true},
-		{"IPv6 a different port", at("http", "[::1]:8080"), at("http", "[::1]:8081"), false},
-		{"IPv6 a different address", at("http", "[::1]:8080"), at("http", "[::2]:8080"), false},
-		{"IPv6 hex case", at("https", "[2001:DB8::A]"), at("https", "[2001:db8::a]:443"), true},
-		{"scheme case", at("HTTPS", "db.example"), at("https", "db.example:443"), true},
-		{"host case", at("https", "DB.Example"), at("https", "db.example"), true},
-		{"a subdomain", at("https", "db.example"), at("https", "a.db.example"), false},
-		{"a different host", at("http", "127.0.0.1:8081"), at("http", "localhost:8081"), false},
-	} {
-		if got := sameOrigin(test.a, test.b); got != test.same {
-			t.Errorf("%s: sameOrigin(%s, %s) = %v", test.name, test.a, test.b, got)
-		}
-		if got := sameOrigin(test.b, test.a); got != test.same {
-			t.Errorf("%s reversed: sameOrigin(%s, %s) = %v", test.name, test.b, test.a, got)
-		}
+		_ = socket.Close()
 	}
 }
