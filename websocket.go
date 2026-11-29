@@ -3,7 +3,9 @@ package ekodb
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"log"
 	"math/rand/v2"
 	"net/url"
 	"strings"
@@ -292,8 +294,18 @@ func (ws *WebSocketClient) connect() error {
 		dialCtx, ws.cancel = context.WithCancel(dialCtx)
 		ws.ctx = dialCtx
 	}
-	conn, _, err := websocket.DefaultDialer.DialContext(dialCtx, u.String(), header)
+	conn, resp, err := websocket.DefaultDialer.DialContext(dialCtx, u.String(), header)
 	if err != nil {
+		// The dialer follows no redirect and reports one as a bad handshake.
+		if resp != nil {
+			if target, ok := unfollowedRedirect(resp); ok {
+				// A relative Location is read against the URL that was dialed.
+				if location, parseErr := u.Parse(resp.Header.Get("Location")); parseErr == nil {
+					target = location
+				}
+				err = refusedRedirect(resp.StatusCode, shownTarget(target, false), websocketRedirectReason)
+			}
+		}
 		return fmt.Errorf("websocket connection failed: %w", err)
 	}
 
@@ -391,6 +403,13 @@ func (ws *WebSocketClient) reconnect() {
 		}
 
 		if err := ws.connect(); err != nil {
+			// A refused redirect is the server's answer: dialing again would
+			// only be redirected again.
+			var refused *HTTPError
+			if errors.As(err, &refused) {
+				ws.abandonSubscriptions(err)
+				return
+			}
 			// Dial failed — grow the backoff (capped) and retry.
 			delay *= 2
 			if delay > reconnectMaxDelay {
@@ -448,6 +467,19 @@ func (ws *WebSocketClient) reconnect() {
 
 		go ws.readLoop(conn)
 		return
+	}
+}
+
+// abandonSubscriptions ends every subscription when a reconnect cannot
+// succeed, closing its channel so the consumer stops waiting.
+func (ws *WebSocketClient) abandonSubscriptions(cause error) {
+	log.Printf("WebSocket reconnect stopped: %v", cause)
+	ws.mu.Lock()
+	defer ws.mu.Unlock()
+	for collection, ch := range ws.subscriptions {
+		delete(ws.subscriptions, collection)
+		delete(ws.subParams, collection)
+		close(ch)
 	}
 }
 

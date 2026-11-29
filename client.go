@@ -102,24 +102,30 @@ type ClientConfig struct {
 	MaxRetries  int                 // Maximum number of retry attempts (default: 3)
 	Timeout     time.Duration       // Request timeout (default: 30s)
 	Format      SerializationFormat // Serialization format (default: MessagePack for best performance, use JSON for debugging)
+	// RedirectPolicy says which redirects are followed (default:
+	// RedirectSameOrigin). The token exchange never follows one.
+	RedirectPolicy RedirectPolicy
 }
 
 // Client represents an ekoDB client
 type Client struct {
-	redactErrors  bool // Secret-bearing admin requests never expose remote errors or URLs.
-	baseURL       string
-	apiKey        string
-	token         string
-	tokenExpiry   int64 // Unix timestamp (seconds) when the cached token expires
-	tokenMu       sync.RWMutex
-	httpClient    *http.Client // Normal requests (has Timeout)
-	streamClient  *http.Client // SSE streaming (no Timeout, only dial timeout)
-	shouldRetry   bool
-	maxRetries    int
-	format        SerializationFormat
-	rateLimitInfo *RateLimitInfo
-	rateLimitMu   sync.RWMutex // Guards rateLimitInfo (written per response, read by callers)
-	schemaCache   *SchemaCache // Optional schema cache for primary_key_alias resolution
+	// Secret-bearing admin requests never expose remote errors or request URLs.
+	// A refused redirect names the origin the server pointed to.
+	redactErrors   bool
+	redirectPolicy RedirectPolicy
+	baseURL        string
+	apiKey         string
+	token          string
+	tokenExpiry    int64 // Unix timestamp (seconds) when the cached token expires
+	tokenMu        sync.RWMutex
+	httpClient     *http.Client // Normal requests (has Timeout)
+	streamClient   *http.Client // SSE streaming (no Timeout, only dial timeout)
+	shouldRetry    bool
+	maxRetries     int
+	format         SerializationFormat
+	rateLimitInfo  *RateLimitInfo
+	rateLimitMu    sync.RWMutex // Guards rateLimitInfo (written per response, read by callers)
+	schemaCache    *SchemaCache // Optional schema cache for primary_key_alias resolution
 }
 
 // Record represents a document in ekoDB
@@ -164,17 +170,20 @@ func newUninitializedClient(config ClientConfig) *Client {
 	// Create HTTP client with automatic gzip compression support
 	// The default transport handles Accept-Encoding and decompression automatically
 	client := &Client{
-		baseURL:     config.BaseURL,
-		apiKey:      config.APIKey,
-		shouldRetry: config.ShouldRetry,
-		maxRetries:  config.MaxRetries,
-		format:      config.Format, // Default is MessagePack (0 value = MessagePack)
+		redirectPolicy: config.RedirectPolicy,
+		baseURL:        config.BaseURL,
+		apiKey:         config.APIKey,
+		shouldRetry:    config.ShouldRetry,
+		maxRetries:     config.MaxRetries,
+		format:         config.Format, // Default is MessagePack (0 value = MessagePack)
 		httpClient: &http.Client{
-			Timeout: config.Timeout,
+			Timeout:       config.Timeout,
+			CheckRedirect: config.RedirectPolicy.checkRedirect,
 		},
 		// streamClient has no request Timeout so SSE streams aren't killed
 		// mid-flight. Only the TCP dial phase is bounded.
 		streamClient: &http.Client{
+			CheckRedirect: config.RedirectPolicy.checkRedirect,
 			Transport: &http.Transport{
 				DialContext: (&net.Dialer{
 					Timeout: config.Timeout,
@@ -253,9 +262,16 @@ func (c *Client) refreshTokenIfStale(staleToken string) error {
 		return err
 	}
 
-	resp, err := c.httpClient.Post(c.baseURL+"/api/auth/token", "application/json", bytes.NewBuffer(body))
+	req, err := http.NewRequest(http.MethodPost, c.baseURL+"/api/auth/token", bytes.NewReader(body))
+	var resp *http.Response
+	if err == nil {
+		req.Header.Set("Content-Type", "application/json")
+		resp, err = c.doTokenExchange(req)
+	}
 	if err != nil {
-		if c.redactErrors {
+		// A refused redirect carries no server text beyond its target.
+		var refused *HTTPError
+		if c.redactErrors && !errors.As(err, &refused) {
 			return fmt.Errorf("admin authentication failed")
 		}
 		return err
@@ -460,8 +476,13 @@ func (c *Client) makeRequestWithRetry(method, path string, data interface{}, att
 	req.Header.Set("Content-Type", contentType)
 	req.Header.Set("Accept", contentType)
 
-	resp, err := c.httpClient.Do(req)
+	resp, err := c.doData(c.httpClient, req)
 	if err != nil {
+		// A refused redirect is the server's answer: it is not sent again.
+		var refused *HTTPError
+		if errors.As(err, &refused) {
+			return nil, err
+		}
 		if c.redactErrors {
 			return nil, fmt.Errorf("admin request failed")
 		}

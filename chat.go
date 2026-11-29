@@ -367,7 +367,7 @@ func (c *Client) RawCompletionStream(request RawCompletionRequest) (*RawCompleti
 	req.Header.Set("Accept", "text/event-stream")
 	req.Header.Set("Authorization", "Bearer "+token)
 
-	resp, err := c.streamClient.Do(req)
+	resp, err := c.doData(c.streamClient, req)
 	if err != nil {
 		return nil, fmt.Errorf("SSE request failed: %w", err)
 	}
@@ -440,7 +440,7 @@ func (c *Client) RawCompletionStreamWithProgress(request RawCompletionRequest, o
 	req.Header.Set("Accept", "text/event-stream")
 	req.Header.Set("Authorization", "Bearer "+token)
 
-	resp, err := c.streamClient.Do(req)
+	resp, err := c.doData(c.streamClient, req)
 	if err != nil {
 		return nil, fmt.Errorf("SSE request failed: %w", err)
 	}
@@ -917,7 +917,7 @@ func (c *Client) ChatMessageStream(ctx context.Context, sessionID string, reques
 	req.Header.Set("Accept", "text/event-stream")
 	req.Header.Set("Authorization", "Bearer "+token)
 
-	resp, err := c.streamClient.Do(req)
+	resp, err := c.doData(c.streamClient, req)
 	if err != nil {
 		return nil, fmt.Errorf("SSE request failed: %w", err)
 	}
@@ -1083,7 +1083,7 @@ func (c *Client) SubscribeSSE(ctx context.Context, collection string, opts *Subs
 	req.Header.Set("Accept", "text/event-stream")
 	req.Header.Set("Authorization", "Bearer "+token)
 
-	resp, err := c.streamClient.Do(req)
+	resp, err := c.doData(c.streamClient, req)
 	if err != nil {
 		return nil, fmt.Errorf("SSE connection failed: %w", err)
 	}

@@ -1,0 +1,502 @@
+package ekodb
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/gorilla/websocket"
+)
+
+const (
+	redirectAPIKey = "mock-api-key"
+	redirectToken  = "mock-bearer-token"
+)
+
+// seenRequest is one request as a mock server received it.
+type seenRequest struct {
+	method, path, authorization, query, body string
+}
+
+// recorder keeps every request a mock server receives.
+type recorder struct {
+	mu   sync.Mutex
+	seen []seenRequest
+}
+
+func (r *recorder) all() []seenRequest {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return append([]seenRequest(nil), r.seen...)
+}
+
+func (r *recorder) hits(path string) int {
+	count := 0
+	for _, request := range r.all() {
+		if request.path == path {
+			count++
+		}
+	}
+	return count
+}
+
+// wrap records each request before the handler answers it. The handler gets the
+// number of earlier requests for the same path.
+func (r *recorder) wrap(handler func(w http.ResponseWriter, req *http.Request, earlier int)) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		body, _ := io.ReadAll(req.Body)
+		earlier := r.hits(req.URL.Path)
+		r.mu.Lock()
+		r.seen = append(r.seen, seenRequest{req.Method, req.URL.Path, req.Header.Get("Authorization"), req.URL.RawQuery, string(body)})
+		r.mu.Unlock()
+		handler(w, req, earlier)
+	})
+}
+
+func mockServer(t *testing.T, handler func(w http.ResponseWriter, req *http.Request, earlier int)) (*httptest.Server, *recorder) {
+	t.Helper()
+	r := &recorder{}
+	server := httptest.NewServer(r.wrap(handler))
+	t.Cleanup(server.Close)
+	return server, r
+}
+
+// otherServer is a second server that would accept whatever is sent to it.
+func otherServer(t *testing.T) (*httptest.Server, *recorder) {
+	return mockServer(t, func(w http.ResponseWriter, _ *http.Request, _ int) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"token":"stolen","collections":[]}`))
+	})
+}
+
+func writeToken(w http.ResponseWriter) {
+	w.Header().Set("Content-Type", "application/json")
+	_, _ = fmt.Fprintf(w, `{"token":%q}`, redirectToken)
+}
+
+func redirectTo(w http.ResponseWriter, status int, location string) {
+	w.Header().Set("Location", location)
+	w.WriteHeader(status)
+}
+
+func targetWithSecrets(server *httptest.Server) string {
+	return strings.Replace(server.URL, "http://", "http://someone:hunter2@", 1) + "/moved?q=query-secret#fragment-secret"
+}
+
+func assertRefused(t *testing.T, err error, status int, target *httptest.Server) {
+	t.Helper()
+	if err == nil {
+		t.Fatalf("%d: expected a refused redirect, got no error", status)
+	}
+	message := err.Error()
+	for _, want := range []string{fmt.Sprint(status), target.URL + "/moved"} {
+		if !strings.Contains(message, want) {
+			t.Errorf("%d: %q does not name %q", status, message, want)
+		}
+	}
+	for _, secret := range []string{"someone", "hunter2", "query-secret", "fragment-secret", redirectAPIKey} {
+		if strings.Contains(message, secret) {
+			t.Errorf("%d: %q contains %q", status, message, secret)
+		}
+	}
+}
+
+// assertRefusedAdmin checks an admin refusal, which names the target's origin
+// and no path: an admin path can name a key.
+func assertRefusedAdmin(t *testing.T, err error, status int, target *httptest.Server) {
+	t.Helper()
+	var refused *HTTPError
+	if !errors.As(err, &refused) || refused.StatusCode != status {
+		t.Fatalf("%d: not a refused redirect: %v", status, err)
+	}
+	message := err.Error()
+	if !strings.Contains(message, target.URL+":") {
+		t.Errorf("%d: %q does not name %q", status, message, target.URL)
+	}
+	for _, secret := range []string{"/moved", "someone", "hunter2", "query-secret", "fragment-secret", redirectAPIKey} {
+		if strings.Contains(message, secret) {
+			t.Errorf("%d: %q contains %q", status, message, secret)
+		}
+	}
+}
+
+func assertNoAuthorization(t *testing.T, r *recorder) {
+	t.Helper()
+	for _, request := range r.all() {
+		if request.authorization != "" || strings.Contains(request.query, redirectToken) {
+			t.Errorf("the other origin received the token: %+v", request)
+		}
+	}
+}
+
+func redirectTestClient(t *testing.T, baseURL string) *Client {
+	t.Helper()
+	client, err := NewClientWithConfig(ClientConfig{BaseURL: baseURL, APIKey: redirectAPIKey, ShouldRetry: true, MaxRetries: 2, Timeout: 5 * time.Second, Format: JSON})
+	if err != nil {
+		t.Fatalf("client: %v", err)
+	}
+	return client
+}
+
+// redirectingData serves a token and redirects every other route.
+func redirectingData(t *testing.T, status int, location string) (*httptest.Server, *recorder) {
+	return mockServer(t, func(w http.ResponseWriter, req *http.Request, _ int) {
+		if req.URL.Path == "/api/auth/token" {
+			writeToken(w)
+			return
+		}
+		redirectTo(w, status, location)
+	})
+}
+
+var allRedirects = []int{301, 302, 303, 307, 308}
+
+func TestTokenExchangeNeverFollowsARedirect(t *testing.T) {
+	for _, status := range allRedirects {
+		other, received := otherServer(t)
+		server, seen := mockServer(t, func(w http.ResponseWriter, _ *http.Request, _ int) {
+			redirectTo(w, status, targetWithSecrets(other))
+		})
+
+		_, err := NewClient(server.URL, redirectAPIKey)
+
+		if got := received.all(); len(got) != 0 {
+			t.Errorf("%d: the second server received %+v", status, got)
+		}
+		assertRefused(t, err, status, other)
+		if hits := seen.hits("/api/auth/token"); hits != 1 {
+			t.Errorf("%d: token route hit %d times", status, hits)
+		}
+	}
+}
+
+func TestTokenRefreshAfter401NeverFollowsARedirect(t *testing.T) {
+	for _, status := range []int{307, 308} {
+		other, received := otherServer(t)
+		server, seen := mockServer(t, func(w http.ResponseWriter, req *http.Request, earlier int) {
+			switch {
+			case req.URL.Path != "/api/auth/token":
+				w.WriteHeader(http.StatusUnauthorized)
+			case earlier == 0:
+				writeToken(w)
+			default:
+				redirectTo(w, status, targetWithSecrets(other))
+			}
+		})
+
+		_, err := redirectTestClient(t, server.URL).ListCollections()
+
+		if got := received.all(); len(got) != 0 {
+			t.Errorf("%d: the second server received %+v", status, got)
+		}
+		assertRefused(t, err, status, other)
+		if hits := seen.hits("/api/auth/token"); hits != 2 {
+			t.Errorf("%d: token route hit %d times", status, hits)
+		}
+	}
+}
+
+func TestDataRequestNeverCarriesTheTokenToAnotherPort(t *testing.T) {
+	for _, status := range []int{307, 308} {
+		other, received := otherServer(t)
+		server, _ := redirectingData(t, status, other.URL+"/moved")
+
+		_, _ = redirectTestClient(t, server.URL).ListCollections()
+
+		assertNoAuthorization(t, received)
+	}
+}
+
+func TestDataRequestNeverCarriesTheTokenToAnotherHost(t *testing.T) {
+	other, received := otherServer(t)
+	server, _ := redirectingData(t, 307, strings.Replace(other.URL, "127.0.0.1", "localhost", 1)+"/moved")
+
+	_, _ = redirectTestClient(t, server.URL).ListCollections()
+
+	assertNoAuthorization(t, received)
+}
+
+// An https server that redirects to http on the same host must not have the
+// token sent on in the clear.
+func TestDataRequestNeverCarriesTheTokenFromHTTPSToHTTP(t *testing.T) {
+	other, received := otherServer(t)
+	secure := httptest.NewTLSServer((&recorder{}).wrap(func(w http.ResponseWriter, req *http.Request, _ int) {
+		if req.URL.Path == "/api/auth/token" {
+			writeToken(w)
+			return
+		}
+		redirectTo(w, 307, other.URL+"/moved")
+	}))
+	t.Cleanup(secure.Close)
+	client := newUninitializedClient(ClientConfig{BaseURL: secure.URL, APIKey: redirectAPIKey, Format: JSON})
+	client.httpClient.Transport = secure.Client().Transport
+	client.streamClient.Transport = secure.Client().Transport
+	if err := client.refreshToken(); err != nil {
+		t.Fatalf("token: %v", err)
+	}
+
+	_, _ = client.ListCollections()
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	_, _ = client.SubscribeSSE(ctx, "things", nil)
+
+	assertNoAuthorization(t, received)
+}
+
+func TestStreamsNeverCarryTheTokenAcrossOrigins(t *testing.T) {
+	other, received := otherServer(t)
+	server, _ := redirectingData(t, 307, other.URL+"/moved")
+	client := redirectTestClient(t, server.URL)
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+
+	_, sseErr := client.SubscribeSSE(ctx, "things", nil)
+	_, chatErr := client.ChatMessageStream(ctx, "chat", ChatMessageRequest{Message: "hi"})
+	_, rawErr := client.RawCompletionStream(RawCompletionRequest{})
+	_, progressErr := client.RawCompletionStreamWithProgress(RawCompletionRequest{}, func(string) {})
+
+	assertNoAuthorization(t, received)
+	for _, err := range []error{sseErr, chatErr, rawErr, progressErr} {
+		if err == nil || !strings.Contains(err.Error(), "307") || !strings.Contains(err.Error(), other.URL+"/moved") {
+			t.Errorf("not a refused redirect: %v", err)
+		}
+	}
+}
+
+func TestWebSocketUpgradeNeverFollowsARedirect(t *testing.T) {
+	for _, status := range []int{307, 308} {
+		other, received := otherServer(t)
+		server, seen := redirectingData(t, status, targetWithSecrets(other))
+
+		_, err := redirectTestClient(t, server.URL).ConnectWS()
+
+		if got := received.all(); len(got) != 0 {
+			t.Errorf("%d: the second server received %+v", status, got)
+		}
+		assertRefused(t, err, status, other)
+		if hits := seen.hits("/api/ws"); hits != 1 {
+			t.Errorf("%d: upgrade route hit %d times", status, hits)
+		}
+	}
+}
+
+func TestAdminTokenExchangeNeverFollowsARedirect(t *testing.T) {
+	for _, status := range []int{307, 308} {
+		other, received := otherServer(t)
+		server, seen := mockServer(t, func(w http.ResponseWriter, _ *http.Request, _ int) {
+			redirectTo(w, status, targetWithSecrets(other))
+		})
+
+		_, err := NewAdminClient(server.URL, redirectAPIKey)
+
+		if got := received.all(); len(got) != 0 {
+			t.Errorf("%d: the second server received %+v", status, got)
+		}
+		assertRefused(t, err, status, other)
+		if hits := seen.hits("/api/auth/token"); hits != 1 {
+			t.Errorf("%d: token route hit %d times", status, hits)
+		}
+	}
+}
+
+func TestAdminRegistrationNeverReSendsTheKey(t *testing.T) {
+	for _, status := range []int{307, 308} {
+		other, received := otherServer(t)
+		server, seen := redirectingData(t, status, targetWithSecrets(other))
+		admin, err := NewAdminClient(server.URL, redirectAPIKey)
+		if err != nil {
+			t.Fatalf("admin: %v", err)
+		}
+
+		_, err = admin.CreateAPIKey(CreateAPIKeyRequest{})
+
+		if got := received.all(); len(got) != 0 {
+			t.Errorf("%d: the second server received %+v", status, got)
+		}
+		assertRefusedAdmin(t, err, status, other)
+		if hits := seen.hits("/api/auth/register"); hits != 1 {
+			t.Errorf("%d: register route hit %d times", status, hits)
+		}
+	}
+}
+
+func TestARedirectOnTheSameOriginIsFollowedWithTheToken(t *testing.T) {
+	for _, status := range allRedirects {
+		server, seen := mockServer(t, func(w http.ResponseWriter, req *http.Request, _ int) {
+			switch req.URL.Path {
+			case "/api/auth/token":
+				writeToken(w)
+			case "/moved":
+				_, _ = w.Write([]byte(`{"collections":["things"]}`))
+			default:
+				redirectTo(w, status, "/moved")
+			}
+		})
+
+		collections, err := redirectTestClient(t, server.URL).ListCollections()
+
+		if err != nil || len(collections) != 1 || collections[0] != "things" {
+			t.Errorf("%d: %v, %v", status, collections, err)
+		}
+		for _, request := range seen.all() {
+			if request.path == "/moved" && request.authorization != "Bearer "+redirectToken {
+				t.Errorf("%d: followed without the token: %+v", status, request)
+			}
+		}
+		if seen.hits("/moved") != 1 {
+			t.Errorf("%d: followed %d times", status, seen.hits("/moved"))
+		}
+	}
+}
+
+func TestARedirectToAnotherOriginIsRefusedByNameAndNotRetried(t *testing.T) {
+	for _, status := range allRedirects {
+		other, received := otherServer(t)
+		server, seen := redirectingData(t, status, targetWithSecrets(other))
+
+		_, err := redirectTestClient(t, server.URL).ListCollections()
+
+		if got := received.all(); len(got) != 0 {
+			t.Errorf("%d: the second server received %+v", status, got)
+		}
+		assertRefused(t, err, status, other)
+		var refused *HTTPError
+		if !errors.As(err, &refused) || refused.StatusCode != status {
+			t.Errorf("%d: no status to branch on: %v", status, err)
+		}
+		if hits := seen.hits("/api/collections"); hits != 1 {
+			t.Errorf("%d: sent %d times", status, hits)
+		}
+	}
+}
+
+func TestRedirectNeverFollowsNothing(t *testing.T) {
+	server, seen := redirectingData(t, 307, "/moved")
+	client, err := NewClientWithConfig(ClientConfig{BaseURL: server.URL, APIKey: redirectAPIKey, Format: JSON, RedirectPolicy: RedirectNever})
+	if err != nil {
+		t.Fatalf("client: %v", err)
+	}
+
+	_, dataErr := client.ListCollections()
+	_, streamErr := client.SubscribeSSE(context.Background(), "things", nil)
+
+	for _, err := range []error{dataErr, streamErr} {
+		if err == nil || !strings.Contains(err.Error(), "307") || !strings.Contains(err.Error(), server.URL+"/moved") || !strings.Contains(err.Error(), neverRedirectReason) {
+			t.Errorf("not a refused redirect: %v", err)
+		}
+	}
+	if seen.hits("/moved") != 0 {
+		t.Errorf("followed %d times", seen.hits("/moved"))
+	}
+}
+
+func TestARedirectLoopStopsAfterTen(t *testing.T) {
+	server, seen := redirectingData(t, 307, "/api/collections")
+
+	_, err := redirectTestClient(t, server.URL).ListCollections()
+
+	if err == nil || !strings.Contains(err.Error(), countRedirectReason) {
+		t.Errorf("not a refused loop: %v", err)
+	}
+	if hits := seen.hits("/api/collections"); hits != maxRedirects+1 {
+		t.Errorf("sent %d times", hits)
+	}
+}
+
+func TestAnUnreadableRedirectTargetIsNotQuoted(t *testing.T) {
+	server, _ := mockServer(t, func(w http.ResponseWriter, _ *http.Request, _ int) {
+		redirectTo(w, 307, "http://someone:hunter2@[::1")
+	})
+
+	_, err := NewClient(server.URL, redirectAPIKey)
+
+	if err == nil || !strings.Contains(err.Error(), "unreadable address") || strings.Contains(err.Error(), "hunter2") {
+		t.Errorf("unexpected error: %v", err)
+	}
+}
+
+// A redirect of a revocation can echo the path, which names the key.
+func TestAnAdminRefusalDoesNotNameTheKeyInThePath(t *testing.T) {
+	const doomed = "a-key-to-revoke"
+	other, received := otherServer(t)
+	server, _ := redirectingData(t, 307, other.URL+"/api/auth/keys/"+doomed)
+	admin, err := NewAdminClient(server.URL, redirectAPIKey)
+	if err != nil {
+		t.Fatalf("admin: %v", err)
+	}
+
+	err = admin.RevokeAPIKey(doomed)
+
+	if err == nil || !strings.Contains(err.Error(), "307") || strings.Contains(err.Error(), doomed) {
+		t.Errorf("unexpected error: %v", err)
+	}
+	if got := received.all(); len(got) != 0 {
+		t.Errorf("the second server received %+v", got)
+	}
+}
+
+// A subscription whose reconnect is redirected ends: it is not dialed again.
+func TestAWebSocketReconnectStopsAtARedirect(t *testing.T) {
+	other, received := otherServer(t)
+	upgrader := websocket.Upgrader{}
+	server, seen := mockServer(t, func(w http.ResponseWriter, req *http.Request, earlier int) {
+		switch {
+		case req.URL.Path == "/api/auth/token":
+			writeToken(w)
+		case earlier > 0:
+			redirectTo(w, 307, other.URL+"/moved")
+		default:
+			conn, err := upgrader.Upgrade(w, req, nil)
+			if err != nil {
+				return
+			}
+			defer func() { _ = conn.Close() }()
+			// The Hello, answered so the client does not wait for a Welcome.
+			if _, _, err := conn.ReadMessage(); err != nil {
+				return
+			}
+			_ = conn.WriteJSON(map[string]any{"type": "Welcome", "payload": map[string]any{"format": "json"}})
+			var subscribe struct {
+				MessageID string `json:"messageId"`
+			}
+			if err := conn.ReadJSON(&subscribe); err != nil {
+				return
+			}
+			_ = conn.WriteJSON(map[string]any{"type": "Success", "messageId": subscribe.MessageID, "payload": map[string]any{}})
+			// Dropped once the subscription is acknowledged.
+			time.Sleep(50 * time.Millisecond)
+		}
+	})
+	socket, err := redirectTestClient(t, server.URL).ConnectWS()
+	if err != nil {
+		t.Fatalf("connect: %v", err)
+	}
+	defer func() { _ = socket.Close() }()
+	notifications, err := socket.Subscribe("things")
+	if err != nil {
+		t.Fatalf("subscribe: %v", err)
+	}
+
+	select {
+	case _, open := <-notifications:
+		if open {
+			t.Fatal("unexpected notification")
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("the subscription was left waiting")
+	}
+	time.Sleep(time.Second)
+	if hits := seen.hits("/api/ws"); hits != 2 {
+		t.Errorf("dialed %d times", hits)
+	}
+	if got := received.all(); len(got) != 0 {
+		t.Errorf("the second server received %+v", got)
+	}
+}
