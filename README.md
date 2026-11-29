@@ -100,6 +100,7 @@ func main() {
         ShouldRetry: true,              // Enable automatic retries (default: true)
         MaxRetries: 3,                  // Maximum retry attempts (default: 3)
         Timeout:    30 * time.Second,   // Request timeout (default: 30s)
+        RedirectPolicy: ekodb.RedirectSameOrigin, // See Redirects (default)
     })
     if err != nil {
         log.Fatal(err)
@@ -128,6 +129,36 @@ func main() {
     if client.IsNearRateLimit() {
         fmt.Println("Warning: Approaching rate limit!")
     }
+}
+```
+
+### Redirects
+
+The token exchange sends the API key in its request body, so the client never
+follows a redirect of it. A server or proxy that redirects the token route (for
+example `http` to `https`) yields an error: set `BaseURL` to the address the
+server answers on.
+
+`ClientConfig.RedirectPolicy` says what happens to a redirect of any other
+request:
+
+| Policy                         | Behaviour                                                                                                                           |
+| ------------------------------ | ----------------------------------------------------------------------------------------------------------------------------------- |
+| `RedirectSameOrigin` (default) | Follows up to 10 redirects that stay on the origin (scheme, host and port) of the request. A redirect leaving the origin is refused |
+| `RedirectNever`                | Follows no redirect                                                                                                                 |
+
+The `AdminClient` never follows a redirect, and a WebSocket upgrade is never
+redirected: a subscription whose reconnect is redirected closes its channel.
+
+A refused redirect is an `*HTTPError` with the redirect status, and it is not
+retried. Its message names the target without user information, query or
+fragment; an admin request names the target's origin only, because an admin path
+can hold a key.
+
+```go
+var refused *ekodb.HTTPError
+if errors.As(err, &refused) && refused.StatusCode == http.StatusPermanentRedirect {
+    log.Printf("fix the base URL: %s", refused.Message)
 }
 ```
 
