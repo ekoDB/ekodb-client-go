@@ -99,7 +99,7 @@ escape_module() {
   printf '%s' "$out"
 }
 
-curl_stderr="$(mktemp)"
+curl_stderr="$(mktemp "${TMPDIR:-/tmp}/ekodb-index-release.XXXXXX")"
 trap 'rm -f "$curl_stderr"' EXIT
 
 # request <method> <url>: sets `code` to the HTTP status of a request that
