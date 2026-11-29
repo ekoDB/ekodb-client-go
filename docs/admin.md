@@ -207,12 +207,13 @@ another key and facet reads require the modern generation.
 and `Timeout` (default 30 seconds). The facade reuses the data SDK's
 authentication, token cache, proactive refresh and JSON transport. It permits
 one refresh after a definite 401; it never retries network failures, timeouts,
-rate limits or server failures, and refuses redirects. After an ambiguous
+rate limits or server failures, and follows no redirect. After an ambiguous
 creation failure, inspect uniquely labeled keys before manually retrying. Errors
 retain useful status codes but omit server bodies, request URLs and underlying
 transport/parser errors that might contain credentials. A refused redirect also
-names the origin (scheme, host and port) it pointed to, so the base URL can be
-corrected; its path is left out, because an admin path can hold a key.
+names the origin (scheme, host and port) it pointed to, when the answer gives
+one that can be read, so the base URL can be corrected; its path is left out,
+because an admin path can hold a key.
 
 Keep identity labels, rotation locks, installation and replacement verification
 in the application. This API provides no delegation, inherited quotas,
