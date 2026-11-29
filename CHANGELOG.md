@@ -6,6 +6,36 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Security
+
+- The token exchange never follows a redirect. It sends the API key in its body,
+  and a 307 or 308 answer re-sent that body to the redirect target; a 301, 302
+  or 303 was followed and the answer's token accepted. **A server or proxy that
+  redirects the token route (for example `http` to `https`) now yields an error,
+  and `BaseURL` must be corrected** (ekoDB/ekodb-client-go#133).
+- A redirect no longer carries the bearer token to another origin. Data requests
+  and the SSE streams kept the `Authorization` header when a redirect changed
+  the port or the scheme on the same host name, `https` to `http` included
+  (ekoDB/ekodb-client-go#133).
+
+### Added
+
+- `ClientConfig.RedirectPolicy`: `RedirectSameOrigin` (the default) or
+  `RedirectNever` (ekoDB/ekodb-client-go#133).
+
+### Changed
+
+- A redirect that leaves the origin of the request (scheme, host and port) is
+  now refused; before, it was followed. A refused redirect is an `*HTTPError`
+  with the redirect status, naming the target without user information, query or
+  fragment, and is not retried. The WebSocket upgrade, which already followed no
+  redirect, reports it the same way instead of `websocket: bad handshake`, and
+  the reconnect of a subscription stops and closes its channel instead of
+  dialing again. `AdminClient` errors name the refused target's origin only
+  (ekoDB/ekodb-client-go#133).
+
 ## [0.34.0] - 2026-11-24
 
 ### Added
