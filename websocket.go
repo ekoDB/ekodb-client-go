@@ -127,9 +127,10 @@ type WebSocketClient struct {
 	wsURL string
 	conn  *websocket.Conn
 
-	// tokenProvider returns a fresh auth token on every (re)connect. It is
-	// read on each dial so a since-expired JWT can be refreshed transparently.
-	tokenProvider func() string
+	// tokenProvider returns a fresh auth token on every (re)connect, or the
+	// refusal of a redirected refresh of it. It is read on each dial so a
+	// since-expired JWT can be refreshed transparently.
+	tokenProvider func() (string, error)
 
 	writeMu         sync.Mutex // serializes all writes to ws.conn
 	mu              sync.Mutex // protects maps + closing/reconnecting flags
@@ -265,7 +266,10 @@ func (ws *WebSocketClient) connect() error {
 
 	var token string
 	if ws.tokenProvider != nil {
-		token = ws.tokenProvider()
+		// A redirected refresh refuses the dial: the upgrade is not sent.
+		if token, err = ws.tokenProvider(); err != nil {
+			return fmt.Errorf("websocket connection failed: %w", err)
+		}
 	}
 
 	// The token travels in this header only: a URL is written to proxy and
@@ -400,7 +404,8 @@ func (ws *WebSocketClient) reconnect() {
 		}
 
 		if err := ws.connect(); err != nil {
-			// A 3xx is the server's answer: the upgrade is not sent again.
+			// A 3xx to the upgrade, or a redirected token refresh ahead of it, is
+			// the server's answer: the reconnect ends.
 			var refused *HTTPError
 			if errors.As(err, &refused) {
 				ws.abandonSubscriptions(err)

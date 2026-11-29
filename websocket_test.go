@@ -101,7 +101,7 @@ func TestWebSocketConnectDoesNotLeakWhenClosing(t *testing.T) {
 	defer cancel()
 	ws := &WebSocketClient{
 		wsURL:         wsURL,
-		tokenProvider: func() string { return "test-token" },
+		tokenProvider: func() (string, error) { return "test-token", nil },
 		ctx:           ctx,
 		cancel:        cancel,
 	}
@@ -2159,7 +2159,7 @@ func TestWebSocketConnectFallsBackToBackgroundContext(t *testing.T) {
 	// connect() reads only wsURL + tokenProvider; ctx is left nil on purpose.
 	ws := &WebSocketClient{
 		wsURL:         rts.wsURL,
-		tokenProvider: func() string { return "test-token" },
+		tokenProvider: func() (string, error) { return "test-token", nil },
 	}
 
 	// Must not panic on the nil context.
@@ -2198,7 +2198,7 @@ func TestWebSocketConnectInitsCancelWhenCtxSetWithoutCancel(t *testing.T) {
 	// ctx set, cancel deliberately left nil.
 	ws := &WebSocketClient{
 		wsURL:         rts.wsURL,
-		tokenProvider: func() string { return "test-token" },
+		tokenProvider: func() (string, error) { return "test-token", nil },
 		ctx:           context.Background(),
 	}
 
@@ -2235,7 +2235,7 @@ func TestWebSocketConnectInitsCtxWhenCancelSetWithoutCtx(t *testing.T) {
 	// cancel set, ctx deliberately left nil.
 	ws := &WebSocketClient{
 		wsURL:         rts.wsURL,
-		tokenProvider: func() string { return "test-token" },
+		tokenProvider: func() (string, error) { return "test-token", nil },
 		cancel:        func() {},
 	}
 
@@ -2703,7 +2703,7 @@ func TestWebSocketCloseAbortsStuckDial(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	ws := &WebSocketClient{
 		wsURL:         unroutable,
-		tokenProvider: func() string { return "test-token" },
+		tokenProvider: func() (string, error) { return "test-token", nil },
 		ctx:           ctx,
 		cancel:        cancel,
 	}
