@@ -149,8 +149,9 @@ request:
 
 Under `RedirectSameOrigin`, a 301, 302 or 303 answering a request other than
 `GET` or `HEAD` is refused too: following it would send a `GET` without the
-body, so a find, for example, would lose its filter and limit. A 307 or 308
-keeps the method and the body and is followed.
+body. The origin has already received the refused request and may have acted on
+it, so do not assume a refused write was not applied. A 307 or 308 keeps the
+method and the body and is followed.
 
 The `AdminClient` never follows a redirect, and a WebSocket upgrade is never
 redirected: a subscription whose reconnect is redirected closes its channel.
