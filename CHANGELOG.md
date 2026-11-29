@@ -27,9 +27,10 @@ and this project adheres to
 - Under `RedirectSameOrigin`, a 301, 302 or 303 answering a request other than
   `GET` or `HEAD` is refused with an `*HTTPError` that has the redirect status,
   and is not retried. Before, a redirect on the same origin was followed as a
-  `GET` without the body, so a find could come back without its filter and
-  limit. A 307 or 308 on the same origin is still followed with the method and
-  body (ekoDB/ekodb-client#438).
+  `GET` without the body. The origin has already received a refused request and
+  may have acted on it, so a refused write must not be assumed unapplied. A 307
+  or 308 on the same origin is still followed with the method and body
+  (ekoDB/ekodb-client#438).
 
 ### Fixed
 
