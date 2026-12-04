@@ -195,21 +195,28 @@ func TestTokenSourceA401AsksTheSourceOnceAndSendsTheRequestOnceMore(t *testing.T
 }
 
 func TestTokenSourceASecond401IsReturnedAfterExactlyTwoSends(t *testing.T) {
-	first, second := farJWT("first"), farJWT("second")
-	source := sourceOf(first, second, farJWT("third"))
-	server, seen := accepting(t, collectionsBody)
-	logs := captureLogs(t)
-	client := sourceClient(t, server.URL, source)
+	// redactErrors is what the admin facade sets. Neither token is in the error
+	// or the log with it or without it.
+	for _, redact := range []bool{false, true} {
+		t.Run(fmt.Sprintf("redactErrors=%t", redact), func(t *testing.T) {
+			first, second := farJWT("first"), farJWT("second")
+			source := sourceOf(first, second, farJWT("third"))
+			server, seen := accepting(t, collectionsBody)
+			logs := captureLogs(t)
+			client := sourceClient(t, server.URL, source)
+			client.redactErrors = redact
 
-	_, err := client.ListCollections()
+			_, err := client.ListCollections()
 
-	if err == nil || !strings.Contains(err.Error(), "401") {
-		t.Fatal("the second 401 was not returned")
+			if err == nil || !strings.Contains(err.Error(), "status 401") {
+				t.Fatal("the second 401 was not returned")
+			}
+			assertSent(t, seen, first, second)
+			assertAsked(t, source, 2)
+			assertNoToken(t, "the error", err.Error(), first, second)
+			assertNoToken(t, "the log", logs.String(), first, second)
+		})
 	}
-	assertSent(t, seen, first, second)
-	assertAsked(t, source, 2)
-	assertNoToken(t, "the error", err.Error(), first, second)
-	assertNoToken(t, "the log", logs.String(), first, second)
 }
 
 func TestTokenSourceAnExpiringTokenIsReplacedBeforeTheNextRequest(t *testing.T) {
