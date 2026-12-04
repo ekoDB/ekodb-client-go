@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"log"
 	"math/rand/v2"
+	"net/http"
 	"net/url"
 	"strings"
 	"sync"
@@ -132,6 +133,12 @@ type WebSocketClient struct {
 	// since-expired JWT can be refreshed transparently.
 	tokenProvider func() (string, error)
 
+	// replaceToken returns a token to dial with in place of one the server
+	// answered with a 401. It is asked at most once per dial. It is nil unless
+	// the parent client has a token source, and a refused upgrade is then not
+	// sent again.
+	replaceToken func(rejected string) (string, error)
+
 	writeMu         sync.Mutex // serializes all writes to ws.conn
 	mu              sync.Mutex // protects maps + closing/reconnecting flags
 	pendingRequests map[string]chan wsResponse
@@ -181,6 +188,10 @@ func (c *Client) WebSocket(wsURL string) (*WebSocketClient, error) {
 		chatStreams:     make(map[string]chan ChatStreamEvent),
 		ctx:             ctx,
 		cancel:          cancel,
+	}
+
+	if c.tokenSource != nil {
+		ws.replaceToken = c.replaceRejectedToken
 	}
 
 	if err := ws.connect(); err != nil {
@@ -274,8 +285,10 @@ func (ws *WebSocketClient) connect() error {
 
 	// The token travels in this header only: a URL is written to proxy and
 	// server logs.
-	header := make(map[string][]string)
-	header["Authorization"] = []string{"Bearer " + token}
+	dial := func(ctx context.Context) (*websocket.Conn, *http.Response, error) {
+		header := http.Header{"Authorization": []string{"Bearer " + token}}
+		return websocket.DefaultDialer.DialContext(ctx, u.String(), header)
+	}
 
 	// DialContext(ws.ctx) so Close()/cancel() can abort an in-flight dial
 	// (DefaultDialer.HandshakeTimeout still bounds a hung handshake). This keeps
@@ -296,7 +309,15 @@ func (ws *WebSocketClient) connect() error {
 		dialCtx, ws.cancel = context.WithCancel(dialCtx)
 		ws.ctx = dialCtx
 	}
-	conn, resp, err := websocket.DefaultDialer.DialContext(dialCtx, u.String(), header)
+	conn, resp, err := dial(dialCtx)
+	if err != nil && resp != nil && resp.StatusCode == http.StatusUnauthorized && ws.replaceToken != nil {
+		// The server refused the token: it is replaced once and the upgrade is
+		// sent once more.
+		if token, err = ws.replaceToken(token); err != nil {
+			return fmt.Errorf("websocket connection failed: %w", err)
+		}
+		conn, resp, err = dial(dialCtx)
+	}
 	if err != nil {
 		// The dialer follows no redirect and reports any answer but the
 		// upgrade as a bad handshake. A 3xx is returned with its status.

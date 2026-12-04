@@ -103,10 +103,25 @@ func (e *HTTPError) IsNotFound() bool {
 	return e.StatusCode == 404
 }
 
-// ClientConfig contains configuration options for the client
+// TokenSource returns a bearer token the server accepts. A client configured
+// with one authenticates with the tokens it returns in place of an API key: it
+// never requests /api/auth/token and holds no API key.
+//
+// The client calls it when it holds no token, when the cached token expires
+// within 60 seconds (a token that carries no readable exp claim is kept for an
+// hour), and once when the server answers a request with a 401. Calls are not
+// concurrent. An error, or a token that is empty or only whitespace, fails the
+// call that needed the token; nothing is sent and there is no fallback.
+//
+// A TokenSource must not call the client it was given to.
+type TokenSource func() (string, error)
+
+// ClientConfig contains configuration options for the client. Exactly one of
+// APIKey and TokenSource must be set.
 type ClientConfig struct {
 	BaseURL     string              // Base URL of the ekoDB server
 	APIKey      string              // API key for authentication
+	TokenSource TokenSource         // Source of bearer tokens, in place of an API key
 	ShouldRetry bool                // Enable automatic retries (default: true)
 	MaxRetries  int                 // Maximum number of retry attempts (default: 3)
 	Timeout     time.Duration       // Request timeout (default: 30s)
@@ -120,6 +135,7 @@ type Client struct {
 	redactErrors  bool
 	baseURL       string
 	apiKey        string
+	tokenSource   TokenSource
 	token         string
 	tokenExpiry   int64        // Unix timestamp (seconds) when the cached token expires
 	tokenMu       sync.RWMutex // Held across a token exchange
@@ -155,8 +171,16 @@ func NewClient(baseURL, apiKey string) (*Client, error) {
 	})
 }
 
-// NewClientWithConfig creates a new ekoDB client with configuration
+// NewClientWithConfig creates a new ekoDB client with configuration. The
+// configuration names exactly one credential, an APIKey or a TokenSource, and
+// the client obtains its first token from it before it is returned.
 func NewClientWithConfig(config ClientConfig) (*Client, error) {
+	switch {
+	case config.APIKey != "" && config.TokenSource != nil:
+		return nil, errors.New("APIKey and TokenSource are both set: configure exactly one")
+	case config.APIKey == "" && config.TokenSource == nil:
+		return nil, errors.New("APIKey or TokenSource is required")
+	}
 	client := newUninitializedClient(config)
 	if err := client.refreshToken(); err != nil {
 		return nil, fmt.Errorf("failed to get auth token: %w", err)
@@ -178,6 +202,7 @@ func newUninitializedClient(config ClientConfig) *Client {
 	client := &Client{
 		baseURL:     config.BaseURL,
 		apiKey:      config.APIKey,
+		tokenSource: config.TokenSource,
 		shouldRetry: config.ShouldRetry,
 		maxRetries:  config.MaxRetries,
 		format:      config.Format, // Default is MessagePack (0 value = MessagePack)
@@ -224,7 +249,13 @@ func (c *Client) IsNearRateLimit() bool {
 // refreshes to avoid returning a token that will expire mid-request. A refresh
 // that fails is logged and the cached token returned, except one refused for a
 // redirect: that refusal is returned, with no token.
+//
+// A client with a token source asks the source instead, also when it holds no
+// token, and returns the source's failure: it has no fallback.
 func (c *Client) getToken() (string, error) {
+	if c.tokenSource != nil {
+		return c.sourceToken()
+	}
 	c.tokenMu.RLock()
 	token := c.token
 	expiry := c.tokenExpiry
@@ -251,6 +282,66 @@ func (c *Client) getToken() (string, error) {
 	return token, nil
 }
 
+// sourceToken returns the cached token of a client with a token source, asking
+// the source when none is cached or the cached one expires within 60 seconds.
+func (c *Client) sourceToken() (string, error) {
+	c.tokenMu.RLock()
+	token, fresh := c.token, c.tokenIsFresh()
+	c.tokenMu.RUnlock()
+	if fresh {
+		return token, nil
+	}
+
+	c.tokenMu.Lock()
+	defer c.tokenMu.Unlock()
+	// Another goroutine may have asked the source while this one waited.
+	if c.tokenIsFresh() {
+		return c.token, nil
+	}
+	return c.askTokenSource()
+}
+
+// tokenIsFresh reports whether a token is cached with more than 60 seconds
+// left. The caller holds tokenMu.
+func (c *Client) tokenIsFresh() bool {
+	return c.token != "" && time.Now().Unix()+60 < c.tokenExpiry
+}
+
+// askTokenSource caches and returns a new token from the source. The caller
+// holds tokenMu.
+func (c *Client) askTokenSource() (string, error) {
+	token, err := c.tokenSource()
+	if err != nil {
+		return "", fmt.Errorf("token source failed: %w", err)
+	}
+	if strings.TrimSpace(token) == "" {
+		return "", errors.New("token source returned an empty token")
+	}
+	c.cacheToken(token)
+	return token, nil
+}
+
+// cacheToken caches token with the expiry its exp claim names, or one hour
+// when it carries none that can be read. The caller holds tokenMu.
+func (c *Client) cacheToken(token string) {
+	c.setToken(token)
+	if exp, ok := extractJWTExpiry(token); ok {
+		c.tokenExpiry = exp
+	} else {
+		c.tokenExpiry = time.Now().Unix() + 3600
+	}
+}
+
+// replaceRejectedToken returns a token to send in place of rejected, which the
+// server answered with a 401. Requests rejected with the same token share one
+// replacement: the first obtains it and the others take it from the cache.
+func (c *Client) replaceRejectedToken(rejected string) (string, error) {
+	if err := c.refreshTokenIfStale(rejected); err != nil {
+		return "", err
+	}
+	return c.getToken()
+}
+
 // streamToken returns the token a stream request is sent with, fetching one when
 // none is cached.
 func (c *Client) streamToken() (string, error) {
@@ -264,6 +355,41 @@ func (c *Client) streamToken() (string, error) {
 		return "", fmt.Errorf("failed to get auth token: %w", err)
 	}
 	return token, nil
+}
+
+// openStream sends the stream request that build returns, with the client's
+// token. When the server answers a client with a token source with a 401, the
+// token is replaced once and the request is sent once more; the answer to that
+// second request is returned whatever its status. A client with an API key gets
+// the 401 back. A request that could not be sent fails with failure and its
+// cause.
+func (c *Client) openStream(failure string, build func() (*http.Request, error)) (*http.Response, error) {
+	token, err := c.streamToken()
+	if err != nil {
+		return nil, err
+	}
+	send := func() (*http.Response, error) {
+		req, err := build()
+		if err != nil {
+			return nil, err
+		}
+		req.Header.Set("Authorization", "Bearer "+token)
+		resp, err := do(c.streamClient, req)
+		if err != nil {
+			return nil, fmt.Errorf("%s: %w", failure, err)
+		}
+		return resp, nil
+	}
+
+	resp, err := send()
+	if err != nil || resp.StatusCode != http.StatusUnauthorized || c.tokenSource == nil {
+		return resp, err
+	}
+	_ = resp.Body.Close()
+	if token, err = c.replaceRejectedToken(token); err != nil {
+		return nil, fmt.Errorf("failed to refresh token: %w", err)
+	}
+	return send()
 }
 
 // refreshToken gets a new authentication token (thread-safe, no stale token check - used at init)
@@ -281,6 +407,17 @@ func (c *Client) refreshTokenIfStale(staleToken string) error {
 	// Double-check: if another goroutine already refreshed the token, skip the HTTP call
 	if staleToken != "" && c.token != staleToken {
 		return nil
+	}
+
+	if c.tokenSource != nil {
+		if staleToken != "" {
+			// The server refused the cached token: it is not kept, even when
+			// the source cannot replace it.
+			c.setToken("")
+			c.tokenExpiry = 0
+		}
+		_, err := c.askTokenSource()
+		return err
 	}
 
 	authReq := map[string]string{"api_key": c.apiKey}
@@ -326,14 +463,7 @@ func (c *Client) refreshTokenIfStale(staleToken string) error {
 		return fmt.Errorf("invalid token response")
 	}
 
-	c.setToken(token)
-
-	// Extract expiry from JWT payload; fall back to 1 hour if decoding fails
-	if exp, ok := extractJWTExpiry(token); ok {
-		c.tokenExpiry = exp
-	} else {
-		c.tokenExpiry = time.Now().Unix() + 3600
-	}
+	c.cacheToken(token)
 
 	return nil
 }
@@ -396,7 +526,9 @@ func (c *Client) setToken(token string) {
 // The token is returned as it is cached: it may be near or past its expiry, or
 // already refused by the server. A refresh that fails leaves the cache as it
 // was, so the earlier token is still returned afterwards, and none is returned
-// when ClearTokenCache had emptied the cache.
+// when ClearTokenCache had emptied the cache. A client with a token source
+// drops a token the server answered with a 401 before it asks the source, so
+// none is returned after a source that failed to replace one.
 func (c *Client) CachedToken() (string, bool) {
 	c.cachedMu.RLock()
 	defer c.cachedMu.RUnlock()

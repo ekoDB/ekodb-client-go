@@ -352,21 +352,17 @@ func (c *Client) RawCompletionStream(request RawCompletionRequest) (*RawCompleti
 		return nil, fmt.Errorf("failed to marshal request: %w", err)
 	}
 
-	req, err := http.NewRequest("POST", c.baseURL+"/api/chat/complete/stream", bytes.NewReader(bodyBytes))
-	if err != nil {
-		return nil, fmt.Errorf("failed to create request: %w", err)
-	}
-	token, err := c.streamToken()
+	resp, err := c.openStream("SSE request failed", func() (*http.Request, error) {
+		req, err := http.NewRequest("POST", c.baseURL+"/api/chat/complete/stream", bytes.NewReader(bodyBytes))
+		if err != nil {
+			return nil, fmt.Errorf("failed to create request: %w", err)
+		}
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("Accept", "text/event-stream")
+		return req, nil
+	})
 	if err != nil {
 		return nil, err
-	}
-	req.Header.Set("Content-Type", "application/json")
-	req.Header.Set("Accept", "text/event-stream")
-	req.Header.Set("Authorization", "Bearer "+token)
-
-	resp, err := do(c.streamClient, req)
-	if err != nil {
-		return nil, fmt.Errorf("SSE request failed: %w", err)
 	}
 	defer func() { _ = resp.Body.Close() }()
 
@@ -422,21 +418,17 @@ func (c *Client) RawCompletionStreamWithProgress(request RawCompletionRequest, o
 		return nil, fmt.Errorf("failed to marshal request: %w", err)
 	}
 
-	req, err := http.NewRequest("POST", c.baseURL+"/api/chat/complete/stream", bytes.NewReader(bodyBytes))
-	if err != nil {
-		return nil, fmt.Errorf("failed to create request: %w", err)
-	}
-	token, err := c.streamToken()
+	resp, err := c.openStream("SSE request failed", func() (*http.Request, error) {
+		req, err := http.NewRequest("POST", c.baseURL+"/api/chat/complete/stream", bytes.NewReader(bodyBytes))
+		if err != nil {
+			return nil, fmt.Errorf("failed to create request: %w", err)
+		}
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("Accept", "text/event-stream")
+		return req, nil
+	})
 	if err != nil {
 		return nil, err
-	}
-	req.Header.Set("Content-Type", "application/json")
-	req.Header.Set("Accept", "text/event-stream")
-	req.Header.Set("Authorization", "Bearer "+token)
-
-	resp, err := do(c.streamClient, req)
-	if err != nil {
-		return nil, fmt.Errorf("SSE request failed: %w", err)
 	}
 	defer func() { _ = resp.Body.Close() }()
 
@@ -895,21 +887,17 @@ func (c *Client) ChatMessageStream(ctx context.Context, sessionID string, reques
 		return nil, fmt.Errorf("failed to marshal request: %w", err)
 	}
 
-	req, err := http.NewRequestWithContext(ctx, "POST", c.baseURL+fmt.Sprintf("/api/chat/%s/messages/stream", url.PathEscape(sessionID)), bytes.NewReader(bodyBytes))
-	if err != nil {
-		return nil, fmt.Errorf("failed to create request: %w", err)
-	}
-	token, err := c.streamToken()
+	resp, err := c.openStream("SSE request failed", func() (*http.Request, error) {
+		req, err := http.NewRequestWithContext(ctx, "POST", c.baseURL+fmt.Sprintf("/api/chat/%s/messages/stream", url.PathEscape(sessionID)), bytes.NewReader(bodyBytes))
+		if err != nil {
+			return nil, fmt.Errorf("failed to create request: %w", err)
+		}
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("Accept", "text/event-stream")
+		return req, nil
+	})
 	if err != nil {
 		return nil, err
-	}
-	req.Header.Set("Content-Type", "application/json")
-	req.Header.Set("Accept", "text/event-stream")
-	req.Header.Set("Authorization", "Bearer "+token)
-
-	resp, err := do(c.streamClient, req)
-	if err != nil {
-		return nil, fmt.Errorf("SSE request failed: %w", err)
 	}
 
 	if resp.StatusCode != http.StatusOK {
@@ -1058,21 +1046,16 @@ func (c *Client) SubscribeSSE(ctx context.Context, collection string, opts *Subs
 		}
 	}
 
-	token, err := c.streamToken()
+	resp, err := c.openStream("SSE connection failed", func() (*http.Request, error) {
+		req, err := http.NewRequestWithContext(ctx, "GET", sseURL, nil)
+		if err != nil {
+			return nil, fmt.Errorf("failed to create SSE request: %w", err)
+		}
+		req.Header.Set("Accept", "text/event-stream")
+		return req, nil
+	})
 	if err != nil {
 		return nil, err
-	}
-
-	req, err := http.NewRequestWithContext(ctx, "GET", sseURL, nil)
-	if err != nil {
-		return nil, fmt.Errorf("failed to create SSE request: %w", err)
-	}
-	req.Header.Set("Accept", "text/event-stream")
-	req.Header.Set("Authorization", "Bearer "+token)
-
-	resp, err := do(c.streamClient, req)
-	if err != nil {
-		return nil, fmt.Errorf("SSE connection failed: %w", err)
 	}
 
 	if resp.StatusCode != http.StatusOK {
