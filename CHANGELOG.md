@@ -6,6 +6,25 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Added
+
+- `ClientConfig.TokenSource`: a function that returns the bearer tokens the
+  client sends, in place of an `APIKey`. Such a client never requests
+  `/api/auth/token` and holds no API key. It asks the source at construction,
+  when the cached token expires within 60 seconds, and once after a 401 to a
+  request, a stream open or a WebSocket upgrade, which is then sent once more.
+  An error or an empty token from the source fails the call, with no fallback. A
+  client with an API key behaves as before (ekoDB/ekodb-client-go#140).
+
+### Changed
+
+- `NewClientWithConfig` requires exactly one of `APIKey` and `TokenSource`, and
+  returns an error before any request otherwise. An empty `APIKey`, also through
+  `NewClient`, used to be sent to the token exchange
+  (ekoDB/ekodb-client-go#140).
+
 ## [0.36.0] - 2026-11-29
 
 ### Security
