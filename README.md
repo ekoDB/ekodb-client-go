@@ -202,7 +202,8 @@ client, err := ekodb.NewClientWithConfig(ekodb.ClientConfig{
   token expires within 60 seconds (a token with no readable `exp` claim is kept
   for an hour), and once when the server answers a request, a stream open or a
   WebSocket upgrade with a 401. That request is then sent once more, and a
-  second 401 is returned. Requests refused together share one new token.
+  second 401 is returned. Requests refused together share one new token; a
+  source that returns the refused token again is asked once by each of them.
 - An error from the source, or an empty token, fails the call that needed the
   token. Nothing is sent and there is no fallback to an earlier token. The
   source's error is wrapped, so `errors.Is` finds it.
