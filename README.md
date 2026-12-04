@@ -181,6 +181,34 @@ A refresh that fails leaves the cache as it was, so the earlier token is still
 returned afterwards, and none is returned when `ClearTokenCache` had emptied the
 cache. `RefreshToken` fetches a new one.
 
+### Token source
+
+A client can take its tokens from your own code instead of an API key. Set
+`TokenSource` in place of `APIKey`: the client then never requests
+`/api/auth/token` and holds no API key. This suits an application that is handed
+short-lived tokens by a service that keeps the key.
+
+```go
+client, err := ekodb.NewClientWithConfig(ekodb.ClientConfig{
+    BaseURL: "http://localhost:8080",
+    // fetchToken is your code: it returns a token the server accepts.
+    TokenSource: func() (string, error) { return fetchToken() },
+})
+```
+
+- Exactly one of `APIKey` and `TokenSource` must be set. Both, or neither, is an
+  error from `NewClientWithConfig`, and so is `NewClient` with an empty key.
+- The source is called once when the client is created, again when the cached
+  token expires within 60 seconds (a token with no readable `exp` claim is kept
+  for an hour), and once when the server answers a request, a stream open or a
+  WebSocket upgrade with a 401. That request is then sent once more, and a
+  second 401 is returned. Requests refused together share one new token.
+- An error from the source, or an empty token, fails the call that needed the
+  token. Nothing is sent and there is no fallback to an earlier token. The
+  source's error is wrapped, so `errors.Is` finds it.
+- The source must not call the client it was given to.
+- `AdminClient` takes an API key only.
+
 ## ✨ Features
 
 - ✅ CRUD operations
@@ -342,7 +370,8 @@ results, err := client.Find("users", query)
 - `NewClient(baseURL, apiKey string) (*Client, error)` - Create client with
   default configuration
 - `NewClientWithConfig(config ClientConfig) (*Client, error)` - Create client
-  with custom configuration
+  with custom configuration. `ClientConfig` takes an `APIKey` or a
+  `TokenSource`, never both
 
 ### Rate Limit Methods
 
