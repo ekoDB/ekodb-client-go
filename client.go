@@ -333,8 +333,11 @@ func (c *Client) cacheToken(token string) {
 }
 
 // replaceRejectedToken returns a token to send in place of rejected, which the
-// server answered with a 401. Requests rejected with the same token share one
-// replacement: the first obtains it and the others take it from the cache.
+// server answered with a 401. When the cached token already differs from
+// rejected, another request has replaced it and that one is returned; otherwise
+// the source is asked. So requests rejected with the same token share one
+// replacement when the source gives a different token, and a source that
+// repeats the rejected token is asked once by each of them.
 func (c *Client) replaceRejectedToken(rejected string) (string, error) {
 	if err := c.refreshTokenIfStale(rejected); err != nil {
 		return "", err
