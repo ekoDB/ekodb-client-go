@@ -10,6 +10,7 @@ import (
 	"net/http/httptest"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -396,6 +397,38 @@ func TestTokenSourceConcurrent401sShareOneReplacement(t *testing.T) {
 	if counts[bearer(first)] != callers || counts[bearer(second)] != callers || len(counts) != 2 {
 		t.Errorf("each caller should send the first token once and the second once, got %d and %d over %d tokens",
 			counts[bearer(first)], counts[bearer(second)], len(counts))
+	}
+}
+
+func TestTokenSourceThatRepeatsARefusedTokenIsAskedOnceByEachRefusedRequest(t *testing.T) {
+	const callers = 8
+	only := farJWT("only")
+	source := sourceOf(only)
+	server, seen := accepting(t, collectionsBody)
+	client := sourceClient(t, server.URL, source)
+
+	var failed atomic.Int32
+	var done sync.WaitGroup
+	for range callers {
+		done.Add(1)
+		go func() {
+			defer done.Done()
+			if _, err := client.ListCollections(); err != nil {
+				failed.Add(1)
+			}
+		}()
+	}
+	done.Wait()
+
+	if failed.Load() != callers {
+		t.Errorf("%d of %d callers failed, want all: the server refuses the only token", failed.Load(), callers)
+	}
+	// The cached token never differs from the refused one, so no caller can
+	// take a replacement from the cache: the construction's token, then one
+	// ask and one more send for each refused request, and no more.
+	assertAsked(t, source, 1+callers)
+	if got := len(sent(seen)); got != 2*callers {
+		t.Errorf("the server received %d requests, want %d", got, 2*callers)
 	}
 }
 
