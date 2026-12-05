@@ -13,6 +13,18 @@ security patches. The HTTP and WebSocket clients use Go's TLS stack; rebuild
 applications with a patched compiler to pick up the certificate-verification fix
 in [GO-2026-6809](https://pkg.go.dev/vuln/GO-2026-6809).
 
+### Post-quantum TLS
+
+The client sets no TLS key exchange preferences, so every connection takes the
+Go toolchain's defaults. On the Go versions this module supports, those offer
+the hybrid post-quantum group `X25519MLKEM768` first (a default since Go 1.24)
+and still offer `X25519`, so a server without a hybrid group negotiates a
+classical one. Running with `GODEBUG=tlsmlkem=0,tlssecpmlkem=0` removes the
+hybrid groups. Request calls go through `http.DefaultTransport` and WebSocket
+upgrades through `websocket.DefaultDialer`: an application that sets
+`CurvePreferences` on either changes what those connections offer. Streams use a
+transport of their own.
+
 ## 📦 Installation
 
 ```bash
