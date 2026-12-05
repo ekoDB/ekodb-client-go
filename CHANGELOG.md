@@ -6,6 +6,15 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Added
+
+- A test that REST, stream and WebSocket connections offer the hybrid
+  post-quantum group `X25519MLKEM768` first, still offer `X25519`, and refuse an
+  untrusted certificate. The README states where the default comes from and what
+  changes it. Client behaviour is unchanged (ekoDB/ekodb-client-go#142).
+
 ## [0.37.0] - 2026-12-04
 
 ### Added
