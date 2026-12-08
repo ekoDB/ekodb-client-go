@@ -12,19 +12,23 @@ import (
 // UserFunction is a reusable sequence of Functions stored in ekoDB.
 // Called by label via the call_function chat tool or REST API.
 type UserFunction struct {
-	Label             string                         `json:"label"`
-	Name              string                         `json:"name"`
-	Description       *string                        `json:"description,omitempty"`
-	Version           *string                        `json:"version,omitempty"`
-	Parameters        map[string]ParameterDefinition `json:"parameters"`
-	Functions         []FunctionStageConfig          `json:"functions"`
-	Tags              []string                       `json:"tags,omitempty"`
-	TransactionConfig *TransactionConfig             `json:"transaction_config,omitempty"`
-	HTTPMethod        *string                        `json:"http_method,omitempty"`
-	HTTPPath          *string                        `json:"http_path,omitempty"`
-	ID                *string                        `json:"id,omitempty"`
-	CreatedAt         *time.Time                     `json:"created_at,omitempty"`
-	UpdatedAt         *time.Time                     `json:"updated_at,omitempty"`
+	Label       string                         `json:"label"`
+	Name        string                         `json:"name"`
+	Description *string                        `json:"description,omitempty"`
+	Version     *string                        `json:"version,omitempty"`
+	Parameters  map[string]ParameterDefinition `json:"parameters"`
+	// Functions is the stage list. Nil when the server omitted it (a read-only
+	// discovery view carries metadata only); a non-nil empty slice is a definition
+	// whose stage list is present and empty. MarshalJSON keeps the two distinct on
+	// the wire.
+	Functions         []FunctionStageConfig `json:"functions,omitempty"`
+	Tags              []string              `json:"tags,omitempty"`
+	TransactionConfig *TransactionConfig    `json:"transaction_config,omitempty"`
+	HTTPMethod        *string               `json:"http_method,omitempty"`
+	HTTPPath          *string               `json:"http_path,omitempty"`
+	ID                *string               `json:"id,omitempty"`
+	CreatedAt         *time.Time            `json:"created_at,omitempty"`
+	UpdatedAt         *time.Time            `json:"updated_at,omitempty"`
 	// CreatedBy is the key (and the subject its token named) that saved the function.
 	// Server-managed and read-only: the server sets it on create, keeps it across
 	// updates and replaces any value sent. Nil for a function saved before the server
@@ -35,6 +39,21 @@ type UserFunction struct {
 	// to let the server apply its default; a server reports nil for a function saved
 	// before the field existed.
 	RunAs *RunAs `json:"run_as,omitempty"`
+}
+
+// MarshalJSON writes the stage list only when it is set: a nil Functions is
+// omitted, and an empty non-nil slice is sent as []. The shadowing field at the
+// outer level wins over the embedded plain copy's Functions field.
+func (f UserFunction) MarshalJSON() ([]byte, error) {
+	type plain UserFunction
+	var stages *[]FunctionStageConfig
+	if f.Functions != nil {
+		stages = &f.Functions
+	}
+	return json.Marshal(struct {
+		plain
+		Functions *[]FunctionStageConfig `json:"functions,omitempty"`
+	}{plain: plain(f), Functions: stages})
 }
 
 // RunAs names whose grants the steps of a stored function run with.

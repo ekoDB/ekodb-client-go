@@ -1,0 +1,38 @@
+{
+  "status": "synthetic contract cases derived from the documented public API; not a server response capture",
+  "discovery_view": {
+    "id": "0123456789abcdef0123456789abcdef",
+    "label": "orders_lookup",
+    "name": "Orders lookup",
+    "description": "Read-only discovery view: metadata only, no stage list",
+    "version": "1.0",
+    "parameters": {},
+    "tags": ["orders"],
+    "http_method": "GET",
+    "http_path": "/orders/:id",
+    "created_at": "2026-12-01T10:00:00Z",
+    "updated_at": "2026-12-01T10:00:00Z"
+  },
+  "full_definition": {
+    "id": "0123456789abcdef0123456789abcdef",
+    "label": "orders_lookup",
+    "name": "Orders lookup",
+    "description": "Full definition with a stage list",
+    "version": "1.0",
+    "parameters": {},
+    "functions": [
+      {"type": "FindAll", "collection": "orders"}
+    ],
+    "tags": ["orders"],
+    "created_at": "2026-12-01T10:00:00Z",
+    "updated_at": "2026-12-01T10:00:00Z"
+  },
+  "empty_stage_list": {
+    "id": "0123456789abcdef0123456789abcdef",
+    "label": "orders_noop",
+    "name": "Orders no-op",
+    "parameters": {},
+    "functions": [],
+    "tags": []
+  }
+}

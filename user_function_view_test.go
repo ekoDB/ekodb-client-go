@@ -1,0 +1,109 @@
+package ekodb
+
+// Read-only discovery views omit `functions`; full definitions include it.
+// Drives the public Client methods over httptest against the shared contract
+// fixture (test-fixtures/user-function-view-contract.json, identical to the
+// ekodb-client copy).
+
+import (
+	"encoding/json"
+	"os"
+	"testing"
+)
+
+type userFunctionViewFixture struct {
+	DiscoveryView  json.RawMessage `json:"discovery_view"`
+	FullDefinition json.RawMessage `json:"full_definition"`
+	EmptyStageList json.RawMessage `json:"empty_stage_list"`
+}
+
+func loadUserFunctionViewFixture(t *testing.T) userFunctionViewFixture {
+	t.Helper()
+	data, err := os.ReadFile("test-fixtures/user-function-view-contract.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var fixture userFunctionViewFixture
+	if err := json.Unmarshal(data, &fixture); err != nil {
+		t.Fatal(err)
+	}
+	return fixture
+}
+
+func TestGetUserFunction_discoveryViewLeavesStagesOmitted(t *testing.T) {
+	fixture := loadUserFunctionViewFixture(t)
+	read, err := functionClientAgainst(t, 200, fixture.DiscoveryView, nil).GetUserFunction("orders_lookup")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if read.Label != "orders_lookup" || read.HTTPPath == nil || *read.HTTPPath != "/orders/:id" {
+		t.Fatalf("discovery metadata not read: %+v", read)
+	}
+	if read.Functions != nil {
+		t.Fatalf("omitted stage list must stay nil, got %v", read.Functions)
+	}
+}
+
+func TestListFunctions_acceptsDiscoveryViewWithoutStages(t *testing.T) {
+	fixture := loadUserFunctionViewFixture(t)
+	body := append(append([]byte("["), fixture.DiscoveryView...), []byte("]")...)
+	listed, err := functionClientAgainst(t, 200, body, nil).ListFunctions(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(listed) != 1 || listed[0].Functions != nil {
+		t.Fatalf("list of discovery views mis-read: %+v", listed)
+	}
+}
+
+func TestGetUserFunction_fullDefinitionKeepsStages(t *testing.T) {
+	fixture := loadUserFunctionViewFixture(t)
+	read, err := functionClientAgainst(t, 200, fixture.FullDefinition, nil).GetUserFunction("orders_lookup")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(read.Functions) != 1 {
+		t.Fatalf("full definition stages = %d, want 1", len(read.Functions))
+	}
+}
+
+func TestGetUserFunction_emptyStageListIsPresentAndEmpty(t *testing.T) {
+	fixture := loadUserFunctionViewFixture(t)
+	read, err := functionClientAgainst(t, 200, fixture.EmptyStageList, nil).GetUserFunction("orders_noop")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if read.Functions == nil || len(read.Functions) != 0 {
+		t.Fatalf("explicit empty stage list must be non-nil and empty, got %v", read.Functions)
+	}
+}
+
+func TestSaveUserFunction_unsetStagesAreNotSent(t *testing.T) {
+	var recorded recordedRequest
+	definition := UserFunction{Label: "orders_lookup", Name: "Orders lookup"}
+	if _, err := functionClientAgainst(t, 200, []byte(`{"status":"success","id":"view-id"}`), &recorded).SaveUserFunction(definition); err != nil {
+		t.Fatal(err)
+	}
+	var sent map[string]json.RawMessage
+	if err := json.Unmarshal([]byte(recorded.Body), &sent); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := sent["functions"]; ok {
+		t.Fatalf("unset stage list must be omitted, not sent as null or []: %s", recorded.Body)
+	}
+}
+
+func TestSaveUserFunction_emptyStageListIsSentAsEmptyArray(t *testing.T) {
+	var recorded recordedRequest
+	definition := UserFunction{Label: "orders_noop", Name: "No-op", Functions: []FunctionStageConfig{}}
+	if _, err := functionClientAgainst(t, 200, []byte(`{"status":"success","id":"noop-id"}`), &recorded).SaveUserFunction(definition); err != nil {
+		t.Fatal(err)
+	}
+	var sent map[string]json.RawMessage
+	if err := json.Unmarshal([]byte(recorded.Body), &sent); err != nil {
+		t.Fatal(err)
+	}
+	if string(sent["functions"]) != "[]" {
+		t.Fatalf("empty stage list must be sent as [], got %s", sent["functions"])
+	}
+}
