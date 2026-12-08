@@ -159,3 +159,37 @@ func TestUpdateUserFunction_emptyStageListIsSentAsEmptyArray(t *testing.T) {
 		t.Fatalf("empty stage list must be sent as [], got %s", sent["functions"])
 	}
 }
+
+// TestMarshalUserFunction_stageListStates pins the wire form of the two states a
+// caller can set: a nil stage list is omitted, an empty one is sent as [].
+func TestMarshalUserFunction_stageListStates(t *testing.T) {
+	cases := map[string]struct {
+		functions []FunctionStageConfig
+		want      string
+	}{
+		"nil is omitted": {functions: nil, want: ""},
+		"empty is []":    {functions: []FunctionStageConfig{}, want: "[]"},
+	}
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			raw, err := json.Marshal(UserFunction{Label: "orders_lookup", Name: "Orders lookup", Functions: tc.functions})
+			if err != nil {
+				t.Fatal(err)
+			}
+			var sent map[string]json.RawMessage
+			if err := json.Unmarshal(raw, &sent); err != nil {
+				t.Fatal(err)
+			}
+			got, present := sent["functions"]
+			if tc.want == "" {
+				if present {
+					t.Fatalf("nil stage list must be omitted, got %s", got)
+				}
+				return
+			}
+			if !present || string(got) != tc.want {
+				t.Fatalf("functions = %s (present=%v), want %s", got, present, tc.want)
+			}
+		})
+	}
+}
