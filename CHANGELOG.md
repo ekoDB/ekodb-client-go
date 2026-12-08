@@ -10,11 +10,11 @@ and this project adheres to
 
 ### Changed
 
-- `UserFunction.Functions` is omitted from a save when nil, and sent as `[]`
-  when it is a non-nil empty slice. Before, a nil slice was sent as `null`.
-  Decoding is unchanged: a discovery view without `functions` leaves the field
-  nil, and an explicit `[]` decodes to a non-nil empty slice, so the two stay
-  distinct.
+- `UserFunction.Functions` is decoded nil when the server omits it (a read-only
+  discovery view), and an explicit `[]` decodes to a non-nil empty slice, so the
+  two stay distinct. A save or update with a nil `Functions` is refused before
+  any request is sent, because the service requires the stage list; a non-nil
+  empty slice is sent as `[]`.
 
 ## [0.38.0] - 2026-12-05
 
