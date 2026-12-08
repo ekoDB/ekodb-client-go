@@ -6,6 +6,16 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Changed
+
+- `UserFunction.Functions` is omitted from a save when nil, and sent as `[]`
+  when it is a non-nil empty slice. Before, a nil slice was sent as `null`.
+  Decoding is unchanged: a discovery view without `functions` leaves the field
+  nil, and an explicit `[]` decodes to a non-nil empty slice, so the two stay
+  distinct.
+
 ## [0.38.0] - 2026-12-05
 
 ### Added
