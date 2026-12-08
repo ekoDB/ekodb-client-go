@@ -20,7 +20,7 @@ type UserFunction struct {
 	// Functions is the stage list. Nil when the server omitted it (a read-only
 	// discovery view carries metadata only); a non-nil empty slice is a definition
 	// whose stage list is present and empty. MarshalJSON keeps the two distinct on
-	// the wire.
+	// the wire. A save or update with Functions nil is refused before any request.
 	Functions         []FunctionStageConfig `json:"functions,omitempty"`
 	Tags              []string              `json:"tags,omitempty"`
 	TransactionConfig *TransactionConfig    `json:"transaction_config,omitempty"`
@@ -1686,10 +1686,22 @@ type StageStats struct {
 	ExecutionTimeMs int64  `json:"execution_time_ms"`
 }
 
+// checkStageList refuses a write whose stage list is unset. The service requires
+// `functions` on save and update, so an unset list fails here and nothing is sent.
+func checkStageList(function UserFunction) error {
+	if function.Functions == nil {
+		return fmt.Errorf("UserFunction %q has no stage list; set Functions (an empty slice is a valid stage list) before saving or updating", function.Label)
+	}
+	return nil
+}
+
 // Client methods for functions
 
 // SaveFunction creates a new function
 func (c *Client) SaveFunction(function UserFunction) (string, error) {
+	if err := checkStageList(function); err != nil {
+		return "", err
+	}
 	if err := checkRunAs(function); err != nil {
 		return "", err
 	}
@@ -1750,6 +1762,9 @@ func (c *Client) ListFunctions(tags []string) ([]UserFunction, error) {
 
 // UpdateFunction updates an existing function by ID
 func (c *Client) UpdateFunction(id string, function UserFunction) error {
+	if err := checkStageList(function); err != nil {
+		return err
+	}
 	if err := checkRunAs(function); err != nil {
 		return err
 	}
@@ -1789,6 +1804,9 @@ func (c *Client) CallFunction(labelOrID string, params map[string]interface{}) (
 
 // SaveUserFunction creates a new reusable user function
 func (c *Client) SaveUserFunction(userFunction UserFunction) (string, error) {
+	if err := checkStageList(userFunction); err != nil {
+		return "", err
+	}
 	if err := checkRunAs(userFunction); err != nil {
 		return "", err
 	}
@@ -1849,6 +1867,9 @@ func (c *Client) ListUserFunctions(tags []string) ([]UserFunction, error) {
 
 // UpdateUserFunction updates an existing user function by label
 func (c *Client) UpdateUserFunction(label string, userFunction UserFunction) error {
+	if err := checkStageList(userFunction); err != nil {
+		return err
+	}
 	if err := checkRunAs(userFunction); err != nil {
 		return err
 	}

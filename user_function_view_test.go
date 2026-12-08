@@ -2,12 +2,16 @@ package ekodb
 
 // Read-only discovery views omit `functions`; full definitions include it.
 // Drives the public Client methods over httptest against the shared contract
-// fixture (test-fixtures/user-function-view-contract.json, identical to the
-// ekodb-client copy).
+// fixture (test-fixtures/user-function-view-contract.json, identical to
+// ekoDB/ekodb-client@19f2d31:test-fixtures/user-function-view-contract.json).
 
 import (
 	"encoding/json"
+	"net/http"
+	"net/http/httptest"
 	"os"
+	"strings"
+	"sync/atomic"
 	"testing"
 )
 
@@ -78,18 +82,51 @@ func TestGetUserFunction_emptyStageListIsPresentAndEmpty(t *testing.T) {
 	}
 }
 
-func TestSaveUserFunction_unsetStagesAreNotSent(t *testing.T) {
-	var recorded recordedRequest
+// unsentWriteClient answers the token exchange the constructor makes, then counts
+// every other request. A write refused before it is sent leaves the count at zero.
+func unsentWriteClient(t *testing.T) (*Client, *atomic.Int32) {
+	t.Helper()
+	var hits atomic.Int32
+	token := mockTokenHandler(t)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/api/auth/token" {
+			token(w, r)
+			return
+		}
+		hits.Add(1)
+		w.WriteHeader(http.StatusInternalServerError)
+	}))
+	t.Cleanup(server.Close)
+	return createTestClient(t, server), &hits
+}
+
+func TestWritesWithoutStageListAreRefusedBeforeSending(t *testing.T) {
 	definition := UserFunction{Label: "orders_lookup", Name: "Orders lookup"}
-	if _, err := functionClientAgainst(t, 200, []byte(`{"status":"success","id":"view-id"}`), &recorded).SaveUserFunction(definition); err != nil {
-		t.Fatal(err)
+	writes := map[string]func(*Client) error{
+		"SaveFunction": func(c *Client) error {
+			_, err := c.SaveFunction(definition)
+			return err
+		},
+		"UpdateFunction": func(c *Client) error {
+			return c.UpdateFunction("view-id", definition)
+		},
+		"SaveUserFunction": func(c *Client) error {
+			_, err := c.SaveUserFunction(definition)
+			return err
+		},
+		"UpdateUserFunction": func(c *Client) error {
+			return c.UpdateUserFunction("orders_lookup", definition)
+		},
 	}
-	var sent map[string]json.RawMessage
-	if err := json.Unmarshal([]byte(recorded.Body), &sent); err != nil {
-		t.Fatal(err)
-	}
-	if _, ok := sent["functions"]; ok {
-		t.Fatalf("unset stage list must be omitted, not sent as null or []: %s", recorded.Body)
+	for name, write := range writes {
+		client, hits := unsentWriteClient(t)
+		err := write(client)
+		if err == nil || !strings.Contains(err.Error(), "no stage list") {
+			t.Fatalf("%s: want a no-stage-list refusal, got %v", name, err)
+		}
+		if n := hits.Load(); n != 0 {
+			t.Fatalf("%s: refused write reached the server %d time(s)", name, n)
+		}
 	}
 }
 
@@ -97,6 +134,21 @@ func TestSaveUserFunction_emptyStageListIsSentAsEmptyArray(t *testing.T) {
 	var recorded recordedRequest
 	definition := UserFunction{Label: "orders_noop", Name: "No-op", Functions: []FunctionStageConfig{}}
 	if _, err := functionClientAgainst(t, 200, []byte(`{"status":"success","id":"noop-id"}`), &recorded).SaveUserFunction(definition); err != nil {
+		t.Fatal(err)
+	}
+	var sent map[string]json.RawMessage
+	if err := json.Unmarshal([]byte(recorded.Body), &sent); err != nil {
+		t.Fatal(err)
+	}
+	if string(sent["functions"]) != "[]" {
+		t.Fatalf("empty stage list must be sent as [], got %s", sent["functions"])
+	}
+}
+
+func TestUpdateUserFunction_emptyStageListIsSentAsEmptyArray(t *testing.T) {
+	var recorded recordedRequest
+	definition := UserFunction{Label: "orders_noop", Name: "No-op", Functions: []FunctionStageConfig{}}
+	if err := functionClientAgainst(t, 200, []byte(`{"status":"success"}`), &recorded).UpdateUserFunction("orders_noop", definition); err != nil {
 		t.Fatal(err)
 	}
 	var sent map[string]json.RawMessage
