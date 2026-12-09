@@ -161,6 +161,12 @@ func main() {
     }
     fmt.Printf("Inserted: %+v\n", inserted)
 
+    // Check rate limit status
+    if rateLimitInfo := client.GetRateLimitInfo(); rateLimitInfo != nil {
+        fmt.Printf("Rate limit: %d/%d remaining (%.1f%%)\n",
+            rateLimitInfo.Remaining, rateLimitInfo.Limit, rateLimitInfo.RemainingPercentage())
+    }
+
     // Check if approaching rate limit
     if client.IsNearRateLimit() {
         fmt.Println("Warning: Approaching rate limit!")
