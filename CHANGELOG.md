@@ -6,6 +6,15 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Changed
+
+- README leads with the platform positioning, a quickstart (CLI setup, `go get`,
+  a working snippet) and a solution-first index of runnable examples.
+  Requirements and post-quantum TLS notes move below it, unchanged
+  (ekoDB/ekodb-client-go#145).
+
 ## [0.39.0] - 2026-12-08
 
 ### Changed
