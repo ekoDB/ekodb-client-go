@@ -4,7 +4,92 @@
 [![Go Report Card](https://goreportcard.com/badge/github.com/ekoDB/ekodb-client-go)](https://goreportcard.com/report/github.com/ekoDB/ekodb-client-go)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](https://opensource.org/licenses/MIT)
 
-Official Go client library for ekoDB - a high-performance document database.
+**ekoDB — The Agentic Development Platform.** One engine for documents,
+key-value, vectors, full-text search, real-time WebSockets, database and API
+functions, and a native MCP endpoint. This is the official Go client for it.
+
+## 🚀 Quick Start
+
+Install the ekoDB CLI and set up a live instance:
+
+```bash
+curl -fsSL https://ekodb.io/install.sh | sh && eko setup
+```
+
+Then add the client to your module:
+
+```bash
+go get github.com/ekoDB/ekodb-client-go
+```
+
+```go
+package main
+
+import (
+    "fmt"
+    "log"
+
+    "github.com/ekoDB/ekodb-client-go"
+)
+
+func main() {
+    client, err := ekodb.NewClient("http://localhost:8080", "your-api-key")
+    if err != nil {
+        log.Fatal(err)
+    }
+
+    // Insert a record into a collection.
+    inserted, err := client.Insert("users", ekodb.Record{
+        "name":  "John Doe",
+        "email": "john@example.com",
+    })
+    if err != nil {
+        log.Fatal(err)
+    }
+    fmt.Printf("Inserted: %+v\n", inserted)
+
+    // Query it back.
+    limit := 10
+    users, err := client.Find("users", ekodb.Query{Limit: &limit})
+    if err != nil {
+        log.Fatal(err)
+    }
+    fmt.Printf("Found %d users\n", len(users))
+
+    // Call a stored function by name. Replace "my_function" with one you created.
+    result, err := client.CallFunction("my_function", map[string]interface{}{"name": "John Doe"})
+    if err != nil {
+        log.Printf("CallFunction: %v", err)
+    } else {
+        fmt.Printf("Function result: %+v\n", result)
+    }
+}
+```
+
+## 🧭 What are you building?
+
+Each link below is a runnable Go program in the
+[ekoDB examples](https://github.com/ekoDB/ekodb-client/tree/main/examples/go)
+directory.
+
+- **CRUD and collections** —
+  [client_simple_crud.go](https://github.com/ekoDB/ekodb-client/blob/main/examples/go/client_simple_crud.go)
+- **Stored API functions** —
+  [client_functions.go](https://github.com/ekoDB/ekodb-client/blob/main/examples/go/client_functions.go)
+- **Full-text and vector search** —
+  [client_search.go](https://github.com/ekoDB/ekodb-client/blob/main/examples/go/client_search.go)
+- **RAG over conversation history** —
+  [rag_conversation_system.go](https://github.com/ekoDB/ekodb-client/blob/main/examples/go/rag_conversation_system.go)
+- **AI chat** —
+  [client_chat_basic.go](https://github.com/ekoDB/ekodb-client/blob/main/examples/go/client_chat_basic.go)
+- **Agents, goals and schedules** —
+  [client_goals_tasks_agents.go](https://github.com/ekoDB/ekodb-client/blob/main/examples/go/client_goals_tasks_agents.go),
+  [client_schedules.go](https://github.com/ekoDB/ekodb-client/blob/main/examples/go/client_schedules.go)
+- **Transactions** —
+  [client_transactions.go](https://github.com/ekoDB/ekodb-client/blob/main/examples/go/client_transactions.go)
+- **WebSockets** —
+  [client_simple_websocket.go](https://github.com/ekoDB/ekodb-client/blob/main/examples/go/client_simple_websocket.go),
+  [client_websocket_subscribe.go](https://github.com/ekoDB/ekodb-client/blob/main/examples/go/client_websocket_subscribe.go)
 
 ## Requirements
 
@@ -25,70 +110,10 @@ upgrades through `websocket.DefaultDialer`: an application that sets
 `CurvePreferences` on either changes what those connections offer. Streams use a
 transport of their own.
 
-## 📦 Installation
-
-```bash
-go get github.com/ekoDB/ekodb-client-go
-```
-
-## 🚀 Quick Start
+## ⚙️ Configuration
 
 For key creation, listing, revocation and permission management, use the
 separate [`AdminClient`](docs/admin.md) in this same module.
-
-### Basic Usage
-
-```go
-package main
-
-import (
-    "fmt"
-    "log"
-
-    "github.com/ekoDB/ekodb-client-go"
-)
-
-func main() {
-    // Create client with default configuration
-    client, err := ekodb.NewClient("http://localhost:8080", "your-api-key")
-    if err != nil {
-        log.Fatal(err)
-    }
-
-    // Insert a document
-    record := ekodb.Record{
-        "name":  "John Doe",
-        "email": "john@example.com",
-        "age":   30,
-    }
-
-    inserted, err := client.Insert("users", record)
-    if err != nil {
-        log.Fatal(err)
-    }
-    fmt.Printf("Inserted: %+v\n", inserted)
-
-    // Check rate limit status
-    if rateLimitInfo := client.GetRateLimitInfo(); rateLimitInfo != nil {
-        fmt.Printf("Rate limit: %d/%d remaining (%.1f%%)\n",
-            rateLimitInfo.Remaining, rateLimitInfo.Limit, rateLimitInfo.RemainingPercentage())
-    }
-
-    // Find documents
-    query := ekodb.Query{
-        Limit: intPtr(10),
-    }
-    results, err := client.Find("users", query)
-    if err != nil {
-        log.Fatal(err)
-    }
-    fmt.Printf("Found %d documents\n", len(results))
-}
-
-func intPtr(i int) *int {
-    return &i
-}
-```
 
 ### Advanced Configuration
 
