@@ -1366,6 +1366,22 @@ func (c *Client) Delete(collection, id string, opts ...DeleteOptions) error {
 	return nil
 }
 
+// BatchOperationFailure is one row the server refused in a batch write.
+type BatchOperationFailure struct {
+	// ID is the refused record's ID when the server could name it; empty when unknown.
+	ID string `json:"id,omitempty" msgpack:"id,omitempty"`
+	// Error is the server's reason for refusing the row.
+	Error string `json:"error" msgpack:"error"`
+}
+
+// BatchOperationResult reports every row of a batch write: the IDs the server
+// wrote and the rows it refused, each with the server's reason. A batch can
+// partly succeed, so check Failed as well as the returned error.
+type BatchOperationResult struct {
+	Successful []string                `json:"successful" msgpack:"successful"`
+	Failed     []BatchOperationFailure `json:"failed" msgpack:"failed"`
+}
+
 // BatchInsertOptions contains optional parameters for BatchInsert
 type BatchInsertOptions struct {
 	BypassRipple  *bool
@@ -1373,7 +1389,7 @@ type BatchInsertOptions struct {
 }
 
 // BatchInsert inserts multiple documents
-func (c *Client) BatchInsert(collection string, records []Record, opts ...BatchInsertOptions) ([]Record, error) {
+func (c *Client) BatchInsert(collection string, records []Record, opts ...BatchInsertOptions) (BatchOperationResult, error) {
 	var bypassRipple *bool
 	if len(opts) > 0 {
 		bypassRipple = opts[0].BypassRipple
@@ -1402,26 +1418,15 @@ func (c *Client) BatchInsert(collection string, records []Record, opts ...BatchI
 	}
 	respBody, err := c.makeRequest("POST", path, query)
 	if err != nil {
-		return nil, err
+		return BatchOperationResult{}, err
 	}
 
-	type batchResult struct {
-		Successful []string      `json:"successful" msgpack:"successful"`
-		Failed     []interface{} `json:"failed" msgpack:"failed"`
-	}
-
-	var result batchResult
+	var result BatchOperationResult
 	if err := c.unmarshal(path, respBody, &result); err != nil {
-		return nil, err
+		return BatchOperationResult{}, err
 	}
 
-	// Convert IDs to Records
-	results := make([]Record, len(result.Successful))
-	for i, id := range result.Successful {
-		results[i] = Record{"id": id}
-	}
-
-	return results, nil
+	return result, nil
 }
 
 // BatchUpdateOptions contains optional parameters for BatchUpdate
@@ -1431,7 +1436,7 @@ type BatchUpdateOptions struct {
 }
 
 // BatchUpdate updates multiple documents
-func (c *Client) BatchUpdate(collection string, updates map[string]Record, opts ...BatchUpdateOptions) ([]Record, error) {
+func (c *Client) BatchUpdate(collection string, updates map[string]Record, opts ...BatchUpdateOptions) (BatchOperationResult, error) {
 	var bypassRipple *bool
 	if len(opts) > 0 {
 		bypassRipple = opts[0].BypassRipple
@@ -1461,26 +1466,15 @@ func (c *Client) BatchUpdate(collection string, updates map[string]Record, opts 
 	}
 	respBody, err := c.makeRequest("PUT", path, query)
 	if err != nil {
-		return nil, err
+		return BatchOperationResult{}, err
 	}
 
-	type batchResult struct {
-		Successful []string      `json:"successful" msgpack:"successful"`
-		Failed     []interface{} `json:"failed" msgpack:"failed"`
-	}
-
-	var result batchResult
+	var result BatchOperationResult
 	if err := c.unmarshal(path, respBody, &result); err != nil {
-		return nil, err
+		return BatchOperationResult{}, err
 	}
 
-	// Convert IDs to Records
-	results := make([]Record, len(result.Successful))
-	for i, id := range result.Successful {
-		results[i] = Record{"id": id}
-	}
-
-	return results, nil
+	return result, nil
 }
 
 // BatchDeleteOptions contains optional parameters for BatchDelete
@@ -1490,7 +1484,7 @@ type BatchDeleteOptions struct {
 }
 
 // BatchDelete deletes multiple documents
-func (c *Client) BatchDelete(collection string, ids []string, opts ...BatchDeleteOptions) (int, error) {
+func (c *Client) BatchDelete(collection string, ids []string, opts ...BatchDeleteOptions) (BatchOperationResult, error) {
 	var bypassRipple *bool
 	if len(opts) > 0 {
 		bypassRipple = opts[0].BypassRipple
@@ -1519,20 +1513,15 @@ func (c *Client) BatchDelete(collection string, ids []string, opts ...BatchDelet
 	}
 	respBody, err := c.makeRequest("DELETE", path, query)
 	if err != nil {
-		return 0, err
+		return BatchOperationResult{}, err
 	}
 
-	type batchResult struct {
-		Successful []string      `json:"successful" msgpack:"successful"`
-		Failed     []interface{} `json:"failed" msgpack:"failed"`
-	}
-
-	var result batchResult
+	var result BatchOperationResult
 	if err := c.unmarshal(path, respBody, &result); err != nil {
-		return 0, err
+		return BatchOperationResult{}, err
 	}
 
-	return len(result.Successful), nil
+	return result, nil
 }
 
 // ========== Convenience Methods ==========
@@ -1646,9 +1635,19 @@ func (c *Client) Paginate(collection string, page, pageSize int) ([]Record, erro
 	return c.Find(collection, query)
 }
 
-// KVSet sets a key-value pair
-func (c *Client) KVSet(key string, value interface{}) error {
+// KVSetOptions contains optional parameters for KVSet.
+type KVSetOptions struct {
+	// TTL is the lifetime of the entry: a duration such as "30s" or "1h", or an
+	// RFC 3339 timestamp. Empty keeps the server's default expiry.
+	TTL string
+}
+
+// KVSet sets a key-value pair. Pass KVSetOptions{TTL: "1h"} to expire the entry.
+func (c *Client) KVSet(key string, value interface{}, opts ...KVSetOptions) error {
 	data := map[string]interface{}{"value": value}
+	if len(opts) > 0 && opts[0].TTL != "" {
+		data["ttl"] = opts[0].TTL
+	}
 	_, err := c.makeRequest("POST", "/api/kv/set/"+url.PathEscape(key), data)
 	return err
 }
