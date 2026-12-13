@@ -8,12 +8,40 @@ and this project adheres to
 
 ## [Unreleased]
 
+### Added
+
+- `KVSet` takes an optional `KVSetOptions{TTL}`. The TTL is sent in the request
+  body beside the value and is omitted when empty, so `KVSet(key, value)` sends
+  the same body as before (ekoDB/ekodb-client-go#148).
+- `StageIncrement` builds the typed Increment stage: collection, record ID,
+  field, an optional amount (a nil amount leaves the server's default, and a
+  string placeholder is passed through) and bypass ripple
+  (ekoDB/ekodb-client-go#148).
+- `AdminClient.CreateQueryIndex`, `ListQueryIndexes` and `DeleteQueryIndex`,
+  with `QueryIndexRequest`, `QueryIndex` and the `QueryIndexHash` and
+  `QueryIndexBTree` types. They support composite and unique indexes. A unique
+  index refused over existing duplicates is an `*HTTPError` with status 409
+  (ekoDB/ekodb-client-go#151).
+
 ### Changed
 
+- **Breaking:** `BatchInsert`, `BatchUpdate` and `BatchDelete` return a
+  `BatchOperationResult`: `Successful` lists the written IDs, and `Failed` lists
+  each refused row with the server's reason and its ID when the server names one.
+  Before, a refused row was dropped. `BatchInsert` and `BatchUpdate` used to
+  return `[]Record` of `{"id"}`, and `BatchDelete` returned an `int` count. Replace
+  `len(result)` with `len(result.Successful)`, and check `result.Failed` after
+  every batch (ekoDB/ekodb-client-go#150).
 - README leads with the platform positioning, a quickstart (CLI setup, `go get`,
   a working snippet) and a solution-first index of runnable examples.
   Requirements and post-quantum TLS notes move below it, unchanged
   (ekoDB/ekodb-client-go#145).
+
+### Fixed
+
+- `WebSocketClient.ListCollections` sends `GetCollections` as a unit frame with
+  no `payload` key. The empty object it sent was rejected by the server, so the
+  call failed on every WebSocket connection (ekoDB/ekodb-client-go#149).
 
 ## [0.39.0] - 2026-12-08
 
