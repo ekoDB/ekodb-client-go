@@ -2837,3 +2837,62 @@ func TestWebSocketCreateCollectionWithoutSchemaSendsEmptyFields(t *testing.T) {
 		t.Fatal("timeout")
 	}
 }
+
+// GetCollections is a unit message on the server: its frame carries no payload
+// key at all. An empty object is rejected by servers that model it as a bare
+// unit variant, so the client must not send one.
+func TestWebSocketListCollectionsSendsUnitFrame(t *testing.T) {
+	wsURL, connCh, server := setupTestWSServer(t)
+	defer server.Close()
+
+	client := &Client{token: "test-token"}
+	ws, err := client.WebSocket(wsURL)
+	if err != nil {
+		t.Fatalf("failed to create WebSocket client: %v", err)
+	}
+	defer ws.Close()
+
+	serverConn := <-connCh
+	defer serverConn.Close()
+
+	type listResult struct {
+		names []string
+		err   error
+	}
+	resultCh := make(chan listResult, 1)
+	go func() {
+		names, err := ws.ListCollections()
+		resultCh <- listResult{names, err}
+	}()
+
+	msg := readMessage(t, serverConn)
+	if msg["type"] != "GetCollections" {
+		t.Fatalf("expected GetCollections, got %v", msg["type"])
+	}
+	if _, present := msg["payload"]; present {
+		t.Fatalf("GetCollections must send no payload key, got %v", msg["payload"])
+	}
+	if _, ok := msg["messageId"].(string); !ok {
+		t.Fatalf("expected a messageId, got %v", msg["messageId"])
+	}
+
+	mustWriteJSON(t, serverConn, map[string]interface{}{
+		"type": "Success",
+		"payload": map[string]interface{}{
+			"message_id": msg["messageId"],
+			"data":       []string{"users", "orders"},
+		},
+	})
+
+	select {
+	case res := <-resultCh:
+		if res.err != nil {
+			t.Fatalf("ListCollections failed: %v", res.err)
+		}
+		if len(res.names) != 2 || res.names[0] != "users" || res.names[1] != "orders" {
+			t.Fatalf("expected [users orders], got %v", res.names)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("timeout")
+	}
+}
