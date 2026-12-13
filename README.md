@@ -429,9 +429,24 @@ results, err := client.Find("users", query)
 - `FindByID(collection, id string) (Record, error)`
 - `Update(collection, id string, record Record, opts ...UpdateOptions) (Record, error)`
 - `Delete(collection, id string, opts ...DeleteOptions) error`
-- `BatchInsert(collection string, records []Record, opts ...BatchInsertOptions) ([]Record, error)`
-- `BatchUpdate(collection string, updates map[string]Record, opts ...BatchUpdateOptions) ([]Record, error)`
-- `BatchDelete(collection string, ids []string, opts ...BatchDeleteOptions) (int, error)`
+- `BatchInsert(collection string, records []Record, opts ...BatchInsertOptions) (BatchOperationResult, error)`
+- `BatchUpdate(collection string, updates map[string]Record, opts ...BatchUpdateOptions) (BatchOperationResult, error)`
+- `BatchDelete(collection string, ids []string, opts ...BatchDeleteOptions) (BatchOperationResult, error)`
+
+A batch write can partly succeed. `BatchOperationResult.Successful` lists the
+IDs the server wrote, and `BatchOperationResult.Failed` lists each refused row
+with the server's `Error` reason and its `ID` when the server could name it. A
+refused row is not an error return: check `Failed` after every batch.
+
+```go
+result, err := client.BatchInsert("users", records)
+if err != nil {
+    return err
+}
+for _, refused := range result.Failed {
+    log.Printf("row %q refused: %s", refused.ID, refused.Error)
+}
+```
 
 ### Query Builder Methods
 
@@ -516,7 +531,8 @@ within the transaction.
 
 ### Key-Value Methods
 
-- `KVSet(key string, value interface{}) error`
+- `KVSet(key string, value interface{}, opts ...KVSetOptions) error` - pass
+  `KVSetOptions{TTL: "1h"}` to expire the entry
 - `KVGet(key string) (interface{}, error)`
 - `KVDelete(key string) error`
 - `KVClear() error` - Clear all keys in the KV namespace
@@ -554,6 +570,10 @@ within the transaction.
 - `UpdateUserFunction(label string, userFunction UserFunction) error` - Update
   existing user function
 - `DeleteUserFunction(label string) error` - Delete user function
+- `StageIncrement(collection, recordID, field string, by interface{}, bypassRipple bool) FunctionStageConfig` -
+  atomic increment of a numeric field; a nil `by` adds 1, a negative value
+  decrements, and a string such as `"{{qty}}"` is resolved when the function
+  runs
 
 Attach `TransactionConfig` when supported write stages must commit atomically.
 Omit `IsolationLevel` to use the server default; get/update round trips preserve
