@@ -241,3 +241,41 @@ public client repository is read-only by default and can run the authorized
 disposable lifecycle with `EKODB_ADMIN_LIVE=1`. Creation uses both an admin
 Bearer JWT and the admin key in the body for deployed-server compatibility;
 registration never retries alternative formats.
+
+## Query indexes
+
+`AdminClient` also manages query indexes. They are administration, not data
+access, so they live on the admin facade and not on `Client`:
+
+```go
+admin, err := ekodb.NewAdminClient(os.Getenv("API_BASE_URL"), os.Getenv("API_BASE_KEY"))
+if err != nil {
+    return err
+}
+index, err := admin.CreateQueryIndex("orders", ekodb.QueryIndexRequest{
+    Label:     "orders_customer_sku",
+    Fields:    []string{"customer_id", "sku"},
+    IndexType: ekodb.QueryIndexBTree,
+    Unique:    true,
+})
+if err != nil {
+    return err
+}
+indexes, err := admin.ListQueryIndexes("orders")
+if err != nil {
+    return err
+}
+// A composite index is deleted by its fields, in the order it was created.
+err = admin.DeleteQueryIndex("orders", []string{"customer_id", "sku"})
+```
+
+Fields are indexed in the order given; more than one makes a composite index. A
+unique index is enforced on every later write. Creating a unique index over
+records that already repeat a value combination fails with an `*HTTPError` whose
+`StatusCode` is 409. `AdminClient` redacts server error text, so the message is
+not available to read there, and the status is the signal to act on.
+
+Before any request is sent, `CreateQueryIndex`, `ListQueryIndexes` and
+`DeleteQueryIndex` refuse a blank label, an empty collection, no fields, an
+empty field name, and a field name containing `+`, which is the separator a
+composite index is named by.
