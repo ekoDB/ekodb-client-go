@@ -44,17 +44,26 @@ type QueryIndex struct {
 	Sparse    bool           `json:"sparse"`
 }
 
+// isDotPathSegment reports whether s is "." or "..". URL path escaping leaves
+// both unchanged, so as a route segment they would name another route.
+func isDotPathSegment(s string) bool {
+	return s == "." || s == ".."
+}
+
 // validateQueryIndexCollection refuses a collection that cannot name a route.
 func validateQueryIndexCollection(collection string) error {
 	if strings.TrimSpace(collection) == "" {
 		return fmt.Errorf("a query index needs a collection")
 	}
+	if isDotPathSegment(collection) {
+		return fmt.Errorf("a query index collection cannot be %q", collection)
+	}
 	return nil
 }
 
 // validateQueryIndexFields refuses a field list the server would index wrongly:
-// none at all, an empty name, or a name containing "+", the separator a composite
-// index is named by on delete.
+// none at all, an empty name, a dot path segment, or a name containing "+", the
+// separator a composite index is named by on delete.
 func validateQueryIndexFields(fields []string) error {
 	if len(fields) == 0 {
 		return fmt.Errorf("a query index needs at least one field")
@@ -62,6 +71,9 @@ func validateQueryIndexFields(fields []string) error {
 	for _, field := range fields {
 		if strings.TrimSpace(field) == "" {
 			return fmt.Errorf("a query index field name cannot be empty")
+		}
+		if isDotPathSegment(field) {
+			return fmt.Errorf("a query index field name cannot be %q", field)
 		}
 		if strings.Contains(field, "+") {
 			return fmt.Errorf("query index field name %q cannot contain '+'", field)
@@ -72,7 +84,7 @@ func validateQueryIndexFields(fields []string) error {
 
 // CreateQueryIndex creates a query index on a collection. A unique index over
 // records that already repeat a value combination is refused with an HTTPError
-// whose status is 409 and whose message names the shared values.
+// whose status is 409; the AdminClient redacts the server's message.
 func (a *AdminClient) CreateQueryIndex(collection string, request QueryIndexRequest) (*QueryIndex, error) {
 	if err := validateQueryIndexCollection(collection); err != nil {
 		return nil, err
