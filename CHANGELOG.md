@@ -20,18 +20,19 @@ and this project adheres to
 - `AdminClient.CreateQueryIndex`, `ListQueryIndexes` and `DeleteQueryIndex`,
   with `QueryIndexRequest`, `QueryIndex` and the `QueryIndexHash` and
   `QueryIndexBTree` types. They support composite and unique indexes. A unique
-  index refused over existing duplicates is an `*HTTPError` with status 409
-  (ekoDB/ekodb-client-go#151).
+  index refused over existing duplicates is an `*HTTPError` with status 409.
+  Names with leading or trailing whitespace, and `.` or `..`, are refused before
+  any request rather than trimmed or sent (ekoDB/ekodb-client-go#151).
 
 ### Changed
 
 - **Breaking:** `BatchInsert`, `BatchUpdate` and `BatchDelete` return a
   `BatchOperationResult`: `Successful` lists the written IDs, and `Failed` lists
-  each refused row with the server's reason and its ID when the server names one.
-  Before, a refused row was dropped. `BatchInsert` and `BatchUpdate` used to
-  return `[]Record` of `{"id"}`, and `BatchDelete` returned an `int` count. Replace
-  `len(result)` with `len(result.Successful)`, and check `result.Failed` after
-  every batch (ekoDB/ekodb-client-go#150).
+  each refused row with the server's reason and its ID when the server names
+  one. Before, a refused row was dropped. `BatchInsert` and `BatchUpdate` used
+  to return `[]Record` of `{"id"}`, and `BatchDelete` returned an `int` count.
+  Replace `len(result)` with `len(result.Successful)`, and check `result.Failed`
+  after every batch (ekoDB/ekodb-client-go#150).
 - README leads with the platform positioning, a quickstart (CLI setup, `go get`,
   a working snippet) and a solution-first index of runnable examples.
   Requirements and post-quantum TLS notes move below it, unchanged
