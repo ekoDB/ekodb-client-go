@@ -179,3 +179,40 @@ func TestQueryIndexRefusesInvalidInputWithoutRequest(t *testing.T) {
 		t.Fatalf("%d request(s) sent for invalid input, want none", n)
 	}
 }
+
+// "." and ".." survive URL path escaping, so as a collection or field they would
+// name a different route on the wire. They are refused before any request.
+func TestQueryIndexRefusesDotPathSegmentsWithoutRequest(t *testing.T) {
+	var requests atomic.Int32
+	client := adminTestClient(t, func(w http.ResponseWriter, r *http.Request) {
+		requests.Add(1)
+		_, _ = io.WriteString(w, `{}`)
+	})
+
+	for _, collection := range []string{".", ".."} {
+		if _, err := client.CreateQueryIndex(collection, QueryIndexRequest{Label: "x", Fields: []string{"sku"}, IndexType: QueryIndexHash}); err == nil {
+			t.Errorf("CreateQueryIndex collection %q: expected a refusal", collection)
+		}
+		if _, err := client.ListQueryIndexes(collection); err == nil {
+			t.Errorf("ListQueryIndexes collection %q: expected a refusal", collection)
+		}
+		if err := client.DeleteQueryIndex(collection, []string{"sku"}); err == nil {
+			t.Errorf("DeleteQueryIndex collection %q: expected a refusal", collection)
+		}
+	}
+	for _, field := range []string{".", ".."} {
+		if _, err := client.CreateQueryIndex("orders", QueryIndexRequest{Label: "x", Fields: []string{field}, IndexType: QueryIndexHash}); err == nil {
+			t.Errorf("CreateQueryIndex field %q: expected a refusal", field)
+		}
+		if err := client.DeleteQueryIndex("orders", []string{field}); err == nil {
+			t.Errorf("DeleteQueryIndex field %q: expected a refusal", field)
+		}
+	}
+	if err := client.DeleteQueryIndex("orders", []string{"customer_id", ".."}); err == nil {
+		t.Error("DeleteQueryIndex with a dot-dot field in a composite: expected a refusal")
+	}
+
+	if n := requests.Load(); n != 0 {
+		t.Fatalf("%d request(s) sent for dot path segments, want none", n)
+	}
+}
