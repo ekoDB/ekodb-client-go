@@ -50,10 +50,20 @@ func isDotPathSegment(s string) bool {
 	return s == "." || s == ".."
 }
 
+// isPaddedName reports whether s has leading or trailing whitespace. Such a name
+// is refused rather than trimmed: trimming would silently index a different name
+// than the caller wrote.
+func isPaddedName(s string) bool {
+	return strings.TrimSpace(s) != s
+}
+
 // validateQueryIndexCollection refuses a collection that cannot name a route.
 func validateQueryIndexCollection(collection string) error {
 	if strings.TrimSpace(collection) == "" {
 		return fmt.Errorf("a query index needs a collection")
+	}
+	if isPaddedName(collection) {
+		return fmt.Errorf("a query index collection cannot have leading or trailing whitespace: %q", collection)
 	}
 	if isDotPathSegment(collection) {
 		return fmt.Errorf("a query index collection cannot be %q", collection)
@@ -62,8 +72,8 @@ func validateQueryIndexCollection(collection string) error {
 }
 
 // validateQueryIndexFields refuses a field list the server would index wrongly:
-// none at all, an empty name, a dot path segment, or a name containing "+", the
-// separator a composite index is named by on delete.
+// none at all, an empty name, padded whitespace, a dot path segment, or a name
+// containing "+", the separator a composite index is named by on delete.
 func validateQueryIndexFields(fields []string) error {
 	if len(fields) == 0 {
 		return fmt.Errorf("a query index needs at least one field")
@@ -71,6 +81,9 @@ func validateQueryIndexFields(fields []string) error {
 	for _, field := range fields {
 		if strings.TrimSpace(field) == "" {
 			return fmt.Errorf("a query index field name cannot be empty")
+		}
+		if isPaddedName(field) {
+			return fmt.Errorf("query index field name %q cannot have leading or trailing whitespace", field)
 		}
 		if isDotPathSegment(field) {
 			return fmt.Errorf("a query index field name cannot be %q", field)
@@ -91,6 +104,9 @@ func (a *AdminClient) CreateQueryIndex(collection string, request QueryIndexRequ
 	}
 	if strings.TrimSpace(request.Label) == "" {
 		return nil, fmt.Errorf("a query index needs a label")
+	}
+	if isPaddedName(request.Label) {
+		return nil, fmt.Errorf("a query index label cannot have leading or trailing whitespace: %q", request.Label)
 	}
 	if err := validateQueryIndexFields(request.Fields); err != nil {
 		return nil, err
