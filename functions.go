@@ -1028,6 +1028,25 @@ func StageKvSet(key string, value interface{}, ttl *int64) FunctionStageConfig {
 	}
 }
 
+// StageIncrement atomically adds `by` to a numeric field of one record. A nil
+// `by` is omitted, so the server adds 1; a negative value decrements. `by` may
+// also be a placeholder string such as "{{qty}}", resolved when the function runs.
+func StageIncrement(collection string, recordId string, field string, by interface{}, bypassRipple bool) FunctionStageConfig {
+	data := map[string]interface{}{
+		"collection":    collection,
+		"record_id":     recordId,
+		"field":         field,
+		"bypass_ripple": bypassRipple,
+	}
+	if by != nil {
+		data["by"] = by
+	}
+	return FunctionStageConfig{
+		Stage: "Increment",
+		Data:  data,
+	}
+}
+
 // StageKvDelete deletes a key from the KV store
 func StageKvDelete(key string) FunctionStageConfig {
 	return FunctionStageConfig{

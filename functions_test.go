@@ -1283,3 +1283,50 @@ func TestConditionOperandPreservesIntegerPrecision(t *testing.T) {
 		t.Errorf("operand was rewritten in exponent form.\n got: %s", out)
 	}
 }
+
+// --------------------------------------------------------------------------
+// StageIncrement: the Increment stage the server executes
+// --------------------------------------------------------------------------
+
+func TestStageIncrementMatchesServerShape(t *testing.T) {
+	stage := StageIncrement("orders", "order-1", "quantity", 5, false)
+
+	raw, err := json.Marshal(stage)
+	if err != nil {
+		t.Fatalf("marshal: %v", err)
+	}
+	var got map[string]interface{}
+	if err := json.Unmarshal(raw, &got); err != nil {
+		t.Fatalf("unmarshal: %v", err)
+	}
+	want := map[string]interface{}{
+		"type":          "Increment",
+		"collection":    "orders",
+		"record_id":     "order-1",
+		"field":         "quantity",
+		"by":            float64(5),
+		"bypass_ripple": false,
+	}
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("Increment stage = %v\nwant %v", got, want)
+	}
+}
+
+func TestStageIncrementOmitsByWhenNil(t *testing.T) {
+	stage := StageIncrement("orders", "order-1", "views", nil, true)
+
+	if _, present := stage.Data["by"]; present {
+		t.Fatalf("by must be omitted so the server default of 1 applies, got %v", stage.Data["by"])
+	}
+	if stage.Data["bypass_ripple"] != true {
+		t.Fatalf("bypass_ripple = %v, want true", stage.Data["bypass_ripple"])
+	}
+}
+
+func TestStageIncrementAcceptsPlaceholderBy(t *testing.T) {
+	stage := StageIncrement("orders", "{{id}}", "quantity", "{{qty}}", false)
+
+	if stage.Data["by"] != "{{qty}}" {
+		t.Fatalf("by = %v, want the placeholder string", stage.Data["by"])
+	}
+}

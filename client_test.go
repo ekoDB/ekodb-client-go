@@ -810,12 +810,15 @@ func TestBatchInsertSuccess(t *testing.T) {
 		{"name": "User 2"},
 		{"name": "User 3"},
 	}
-	results, err := client.BatchInsert("users", records)
+	result, err := client.BatchInsert("users", records)
 	if err != nil {
 		t.Fatalf("BatchInsert failed: %v", err)
 	}
-	if len(results) != 3 {
-		t.Errorf("BatchInsert returned %d records, want 3", len(results))
+	if len(result.Successful) != 3 {
+		t.Errorf("BatchInsert returned %d successful IDs, want 3", len(result.Successful))
+	}
+	if len(result.Failed) != 0 {
+		t.Errorf("BatchInsert returned %d failed rows, want 0", len(result.Failed))
 	}
 }
 
@@ -834,12 +837,12 @@ func TestBatchDeleteSuccess(t *testing.T) {
 
 	client := createTestClient(t, server)
 	ids := []string{"id_1", "id_2"}
-	count, err := client.BatchDelete("users", ids)
+	result, err := client.BatchDelete("users", ids)
 	if err != nil {
 		t.Fatalf("BatchDelete failed: %v", err)
 	}
-	if count != 2 {
-		t.Errorf("BatchDelete returned count %d, want 2", count)
+	if len(result.Successful) != 2 {
+		t.Errorf("BatchDelete returned %d successful IDs, want 2", len(result.Successful))
 	}
 }
 
@@ -861,12 +864,12 @@ func TestBatchUpdateSuccess(t *testing.T) {
 		"id_1": {"name": "Updated 1"},
 		"id_2": {"name": "Updated 2"},
 	}
-	results, err := client.BatchUpdate("users", updates)
+	result, err := client.BatchUpdate("users", updates)
 	if err != nil {
 		t.Fatalf("BatchUpdate failed: %v", err)
 	}
-	if len(results) != 2 {
-		t.Errorf("BatchUpdate returned %d records, want 2", len(results))
+	if len(result.Successful) != 2 {
+		t.Errorf("BatchUpdate returned %d successful IDs, want 2", len(result.Successful))
 	}
 }
 
@@ -4237,5 +4240,193 @@ func TestMessagePackErrorBodyIsRedactedInRedactedMode(t *testing.T) {
 	}
 	if httpErr.Message != "admin request failed" {
 		t.Fatalf("Message = %q, want the redacted message", httpErr.Message)
+	}
+}
+
+func TestKVSetSendsTTLInBodyWhenGiven(t *testing.T) {
+	var body map[string]interface{}
+	handlers := map[string]http.HandlerFunc{
+		"POST /api/kv/set/session": func(w http.ResponseWriter, r *http.Request) {
+			if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+				t.Errorf("decode body: %v", err)
+			}
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]interface{}{"value": "token-1"})
+		},
+	}
+	server := createTestServer(t, handlers)
+	defer server.Close()
+
+	client := createTestClient(t, server)
+	if err := client.KVSet("session", "token-1", KVSetOptions{TTL: "1h"}); err != nil {
+		t.Fatalf("KVSet with TTL failed: %v", err)
+	}
+	if body["value"] != "token-1" {
+		t.Errorf("value = %v, want token-1", body["value"])
+	}
+	if body["ttl"] != "1h" {
+		t.Errorf("ttl = %v, want 1h", body["ttl"])
+	}
+}
+
+func TestKVSetBodyUnchangedWithoutTTL(t *testing.T) {
+	var body map[string]interface{}
+	handlers := map[string]http.HandlerFunc{
+		"POST /api/kv/set/session": func(w http.ResponseWriter, r *http.Request) {
+			if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+				t.Errorf("decode body: %v", err)
+			}
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]interface{}{"value": "token-1"})
+		},
+	}
+	server := createTestServer(t, handlers)
+	defer server.Close()
+
+	client := createTestClient(t, server)
+	if err := client.KVSet("session", "token-1"); err != nil {
+		t.Fatalf("KVSet failed: %v", err)
+	}
+	if len(body) != 1 || body["value"] != "token-1" {
+		t.Errorf("body = %v, want only {value: token-1}", body)
+	}
+	if _, present := body["ttl"]; present {
+		t.Errorf("ttl sent without a TTL option: %v", body)
+	}
+}
+
+// A batch that refuses one row reports it in Failed with the server's reason,
+// and the rows it wrote in Successful. The refused row is never dropped.
+func TestBatchInsertReturnsRefusedRowsWithReasons(t *testing.T) {
+	handlers := map[string]http.HandlerFunc{
+		"POST /api/batch/insert/users": func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]interface{}{
+				"successful": []string{"id_1", "id_3"},
+				"failed": []map[string]interface{}{
+					{"id": "id_2", "error": "unique index violated on email"},
+				},
+			})
+		},
+	}
+	server := createTestServer(t, handlers)
+	defer server.Close()
+
+	client := createTestClient(t, server)
+	result, err := client.BatchInsert("users", []Record{{"name": "a"}, {"name": "b"}, {"name": "c"}})
+	if err != nil {
+		t.Fatalf("BatchInsert failed: %v", err)
+	}
+	assertBatchResult(t, result, []string{"id_1", "id_3"}, []BatchOperationFailure{
+		{ID: "id_2", Error: "unique index violated on email"},
+	})
+}
+
+func TestBatchUpdateReturnsRefusedRowsWithReasons(t *testing.T) {
+	handlers := map[string]http.HandlerFunc{
+		"PUT /api/batch/update/users": func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]interface{}{
+				"successful": []string{"id_1"},
+				"failed": []map[string]interface{}{
+					{"id": "id_2", "error": "record not found"},
+				},
+			})
+		},
+	}
+	server := createTestServer(t, handlers)
+	defer server.Close()
+
+	client := createTestClient(t, server)
+	result, err := client.BatchUpdate("users", map[string]Record{
+		"id_1": {"name": "x"},
+		"id_2": {"name": "y"},
+	})
+	if err != nil {
+		t.Fatalf("BatchUpdate failed: %v", err)
+	}
+	assertBatchResult(t, result, []string{"id_1"}, []BatchOperationFailure{
+		{ID: "id_2", Error: "record not found"},
+	})
+}
+
+func TestBatchDeleteReturnsRefusedRowsWithReasons(t *testing.T) {
+	handlers := map[string]http.HandlerFunc{
+		"DELETE /api/batch/delete/users": func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]interface{}{
+				"successful": []string{"id_1"},
+				"failed": []map[string]interface{}{
+					{"id": nil, "error": "record is referenced by a live link"},
+				},
+			})
+		},
+	}
+	server := createTestServer(t, handlers)
+	defer server.Close()
+
+	client := createTestClient(t, server)
+	result, err := client.BatchDelete("users", []string{"id_1", "id_2"})
+	if err != nil {
+		t.Fatalf("BatchDelete failed: %v", err)
+	}
+	// A null id from the server is an unknown ID, not an empty-string ID.
+	assertBatchResult(t, result, []string{"id_1"}, []BatchOperationFailure{
+		{ID: "", Error: "record is referenced by a live link"},
+	})
+}
+
+// The transaction variant keeps its query parameter and still returns the
+// refused rows.
+func TestBatchInsertWithTransactionReturnsRefusedRows(t *testing.T) {
+	var gotTx string
+	handlers := map[string]http.HandlerFunc{
+		"POST /api/batch/insert/users": func(w http.ResponseWriter, r *http.Request) {
+			gotTx = r.URL.Query().Get("transaction_id")
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]interface{}{
+				"successful": []string{},
+				"failed": []map[string]interface{}{
+					{"id": "id_1", "error": "transaction aborted"},
+				},
+			})
+		},
+	}
+	server := createTestServer(t, handlers)
+	defer server.Close()
+
+	client := createTestClient(t, server)
+	tx := "tx-42"
+	result, err := client.BatchInsert("users", []Record{{"name": "a"}}, BatchInsertOptions{TransactionId: &tx})
+	if err != nil {
+		t.Fatalf("BatchInsert failed: %v", err)
+	}
+	if gotTx != "tx-42" {
+		t.Fatalf("transaction_id = %q, want tx-42", gotTx)
+	}
+	assertBatchResult(t, result, []string{}, []BatchOperationFailure{
+		{ID: "id_1", Error: "transaction aborted"},
+	})
+}
+
+// assertBatchResult compares a batch result with the expected successful IDs
+// and refused rows, in order.
+func assertBatchResult(t *testing.T, got BatchOperationResult, successful []string, failed []BatchOperationFailure) {
+	t.Helper()
+	if len(got.Successful) != len(successful) {
+		t.Fatalf("Successful = %v, want %v", got.Successful, successful)
+	}
+	for i := range successful {
+		if got.Successful[i] != successful[i] {
+			t.Fatalf("Successful = %v, want %v", got.Successful, successful)
+		}
+	}
+	if len(got.Failed) != len(failed) {
+		t.Fatalf("Failed = %+v, want %+v", got.Failed, failed)
+	}
+	for i := range failed {
+		if got.Failed[i] != failed[i] {
+			t.Fatalf("Failed[%d] = %+v, want %+v", i, got.Failed[i], failed[i])
+		}
 	}
 }
