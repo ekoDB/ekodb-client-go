@@ -1428,6 +1428,18 @@ func (ws *WebSocketClient) sendCRUD(msgType string, payload map[string]interface
 	return ws.sendRequest(request, messageID)
 }
 
+// sendUnitCRUD sends a message the server defines as taking no arguments. Its
+// frame carries no payload key: a unit message is rejected when it arrives with
+// an empty object as its payload.
+func (ws *WebSocketClient) sendUnitCRUD(msgType string) (json.RawMessage, error) {
+	messageID := ws.genMessageID()
+	request := map[string]interface{}{
+		"type":      msgType,
+		"messageId": messageID,
+	}
+	return ws.sendRequest(request, messageID)
+}
+
 // extractData pulls the "data" field from a response payload.
 func extractData(payloadRaw json.RawMessage) (json.RawMessage, error) {
 	var wrapper struct {
@@ -1669,7 +1681,7 @@ func (ws *WebSocketClient) CreateCollection(name string, schema ...interface{}) 
 
 // ListCollections lists all collections via WebSocket.
 func (ws *WebSocketClient) ListCollections() ([]string, error) {
-	resp, err := ws.sendCRUD("GetCollections", map[string]interface{}{})
+	resp, err := ws.sendUnitCRUD("GetCollections")
 	if err != nil {
 		return nil, err
 	}
