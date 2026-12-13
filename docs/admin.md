@@ -277,5 +277,8 @@ not available to read there, and the status is the signal to act on.
 
 Before any request is sent, `CreateQueryIndex`, `ListQueryIndexes` and
 `DeleteQueryIndex` refuse a blank label, an empty collection, no fields, an
-empty field name, and a field name containing `+`, which is the separator a
-composite index is named by.
+empty field name, a field name containing `+`, which is the separator a
+composite index is named by, a label, collection or field name with leading or
+trailing whitespace (refused rather than trimmed, so the name sent is the name
+written), and a `.` or `..` collection or field name, which URL path escaping
+leaves unchanged and which would address another route.

@@ -145,11 +145,15 @@ func TestQueryIndexRefusesInvalidInputWithoutRequest(t *testing.T) {
 		collection string
 		request    QueryIndexRequest
 	}{
-		"blank label":      {"orders", QueryIndexRequest{Label: "  ", Fields: validFields, IndexType: QueryIndexHash}},
-		"no fields":        {"orders", QueryIndexRequest{Label: "x", Fields: nil, IndexType: QueryIndexHash}},
-		"empty field name": {"orders", QueryIndexRequest{Label: "x", Fields: []string{"customer_id", ""}, IndexType: QueryIndexHash}},
-		"field with plus":  {"orders", QueryIndexRequest{Label: "x", Fields: []string{"a+b"}, IndexType: QueryIndexHash}},
-		"empty collection": {"", QueryIndexRequest{Label: "x", Fields: validFields, IndexType: QueryIndexHash}},
+		"blank label":       {"orders", QueryIndexRequest{Label: "  ", Fields: validFields, IndexType: QueryIndexHash}},
+		"no fields":         {"orders", QueryIndexRequest{Label: "x", Fields: nil, IndexType: QueryIndexHash}},
+		"empty field name":  {"orders", QueryIndexRequest{Label: "x", Fields: []string{"customer_id", ""}, IndexType: QueryIndexHash}},
+		"field with plus":   {"orders", QueryIndexRequest{Label: "x", Fields: []string{"a+b"}, IndexType: QueryIndexHash}},
+		"empty collection":  {"", QueryIndexRequest{Label: "x", Fields: validFields, IndexType: QueryIndexHash}},
+		"padded label":      {"orders", QueryIndexRequest{Label: " x", Fields: validFields, IndexType: QueryIndexHash}},
+		"padded collection": {" orders", QueryIndexRequest{Label: "x", Fields: validFields, IndexType: QueryIndexHash}},
+		"padded field":      {"orders", QueryIndexRequest{Label: "x", Fields: []string{" sku"}, IndexType: QueryIndexHash}},
+		"trailing field":    {"orders", QueryIndexRequest{Label: "x", Fields: []string{"sku "}, IndexType: QueryIndexHash}},
 	}
 	for name, tc := range createCases {
 		if _, err := client.CreateQueryIndex(tc.collection, tc.request); err == nil {
@@ -161,6 +165,8 @@ func TestQueryIndexRefusesInvalidInputWithoutRequest(t *testing.T) {
 		"no fields":        nil,
 		"empty field name": {"customer_id", ""},
 		"field with plus":  {"a+b"},
+		"padded field":     {" sku"},
+		"trailing field":   {"customer_id", "sku "},
 	}
 	for name, fields := range deleteCases {
 		if err := client.DeleteQueryIndex("orders", fields); err == nil {
@@ -170,9 +176,15 @@ func TestQueryIndexRefusesInvalidInputWithoutRequest(t *testing.T) {
 	if err := client.DeleteQueryIndex("", validFields); err == nil {
 		t.Error("DeleteQueryIndex with an empty collection: expected a refusal")
 	}
+	if err := client.DeleteQueryIndex(" orders", validFields); err == nil {
+		t.Error("DeleteQueryIndex with a padded collection: expected a refusal")
+	}
 
 	if _, err := client.ListQueryIndexes(""); err == nil {
 		t.Error("ListQueryIndexes with an empty collection: expected a refusal")
+	}
+	if _, err := client.ListQueryIndexes("orders "); err == nil {
+		t.Error("ListQueryIndexes with a trailing-space collection: expected a refusal")
 	}
 
 	if n := requests.Load(); n != 0 {
