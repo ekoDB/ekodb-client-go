@@ -628,6 +628,37 @@ client adds nothing to the URL query.
 - `Unsubscribe(collection string)` — stop delivery; sends a server-side
   Unsubscribe frame and tears down the local channel
 
+**SSE subscriptions:**
+
+`Client.SubscribeSSE(ctx, collection, opts)` returns `Events` and `Err`
+channels. Cancel the context when the consumer is finished, including when it
+stops receiving events. Cancellation releases the response and closes both
+channels even when the 256-event buffer is full; buffered events remain
+readable. The `Err` channel reports at most one error, including context
+cancellation, and closes without an error on clean EOF.
+
+```go
+ctx, cancel := context.WithCancel(context.Background())
+defer cancel()
+sub, err := client.SubscribeSSE(ctx, "orders", nil)
+if err != nil {
+    return err
+}
+for event := range sub.Events {
+    fmt.Println(event.Event)
+    cancel() // Stop after the first event; no need to drain Events.
+    break
+}
+for streamErr := range sub.Err {
+    if !errors.Is(streamErr, context.Canceled) {
+        return streamErr
+    }
+}
+```
+
+See `ExampleClient_SubscribeSSE_cancellation` in `sse_example_test.go` for a
+runnable example using a local HTTP fixture.
+
 **Schema Cache:**
 
 - `EnableSchemaCache(ttl, maxEntries)` — opt-in LRU cache
