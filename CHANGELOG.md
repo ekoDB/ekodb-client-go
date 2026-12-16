@@ -6,6 +6,17 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Fixed
+
+- `SubscribeSSE` cancellation unblocks a full event channel during normal
+  dispatch and the final pending-event flush. The parser releases the response
+  and closes both output channels without requiring the consumer to drain
+  events. Cancellation tests cover both send sites, idle and partial HTTP reads;
+  a runnable example demonstrates stopping a subscription
+  (ekoDB/ekodb-client-go#153).
+
 ## [0.40.0] - 2026-12-14
 
 ### Added
