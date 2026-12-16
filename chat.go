@@ -1027,7 +1027,9 @@ type SSESubscription struct {
 // events and whose Err channel surfaces any stream-level error.
 // Both channels are closed when the stream ends or the context is cancelled.
 //
-// Cancel the context to stop the subscription and release resources.
+// Cancel the context to stop the subscription and release resources, even if
+// Events is full and the consumer has stopped receiving. Buffered events remain
+// available after cancellation; Err reports the cancellation error.
 //
 // Use this when WebSocket connections aren't available (e.g. behind reverse
 // proxies that block WS upgrades).
@@ -1087,7 +1089,12 @@ func (c *Client) SubscribeSSE(ctx context.Context, collection string, opts *Subs
 					eventData := strings.Join(dataLines, "\n")
 					var notification MutationNotification
 					if err := json.Unmarshal([]byte(eventData), &notification); err == nil {
-						ch <- notification
+						select {
+						case ch <- notification:
+						case <-ctx.Done():
+							errCh <- ctx.Err()
+							return
+						}
 					}
 				}
 				eventType = ""
@@ -1108,7 +1115,12 @@ func (c *Client) SubscribeSSE(ctx context.Context, collection string, opts *Subs
 			eventData := strings.Join(dataLines, "\n")
 			var notification MutationNotification
 			if err := json.Unmarshal([]byte(eventData), &notification); err == nil {
-				ch <- notification
+				select {
+				case ch <- notification:
+				case <-ctx.Done():
+					errCh <- ctx.Err()
+					return
+				}
 			}
 		}
 

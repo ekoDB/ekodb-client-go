@@ -3,7 +3,9 @@ package ekodb
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"reflect"
 	"strings"
@@ -1264,5 +1266,144 @@ func TestSubscribeSSEOptionsStruct(t *testing.T) {
 	}
 	if opts.FilterValue != "order" {
 		t.Errorf("Expected FilterValue=order, got %s", opts.FilterValue)
+	}
+}
+
+// sseBackpressureBody delivers exactly 257 mutations. The final read signals
+// that the parser has reached the send beyond the subscription's 256 slots.
+// Close is deliberately independent of request cancellation, so only parser
+// cleanup can satisfy the test.
+type sseBackpressureBody struct {
+	remaining  int
+	pendingEOF bool
+	reached    chan struct{}
+	closed     chan struct{}
+}
+
+func (b *sseBackpressureBody) Read(p []byte) (int, error) {
+	const event = "event: mutation\ndata: {\"collection\":\"orders\",\"event\":\"insert\"}\n"
+	if b.remaining == 0 {
+		if b.pendingEOF {
+			close(b.reached)
+			b.pendingEOF = false
+		}
+		return 0, io.EOF
+	}
+	b.remaining--
+	block := event + "\n"
+	if b.remaining == 0 {
+		if b.pendingEOF {
+			block = event
+		} else {
+			close(b.reached)
+		}
+	}
+	return copy(p, block), nil
+}
+
+func (b *sseBackpressureBody) Close() error {
+	close(b.closed)
+	return nil
+}
+
+func TestSubscribeSSECancellationBackpressure(t *testing.T) {
+	for _, pendingEOF := range []bool{false, true} {
+		t.Run(fmt.Sprintf("pendingEOF=%t", pendingEOF), func(t *testing.T) {
+			body := &sseBackpressureBody{remaining: 257, pendingEOF: pendingEOF, reached: make(chan struct{}), closed: make(chan struct{})}
+			client, err := NewClientWithConfig(ClientConfig{BaseURL: "http://sse.invalid", TokenSource: func() (string, error) { return "synthetic-token", nil }})
+			if err != nil {
+				t.Fatal(err)
+			}
+			client.streamClient.Transport = roundTripperFunc(func(r *http.Request) (*http.Response, error) {
+				return &http.Response{StatusCode: http.StatusOK, Header: make(http.Header), Body: body, Request: r}, nil
+			})
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			sub, err := client.SubscribeSSE(ctx, "orders", nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			// Release even the broken implementation after a failed assertion.
+			defer func() {
+				cancel()
+				for range sub.Events {
+				}
+			}()
+			select {
+			case <-body.reached:
+			case <-time.After(2 * time.Second):
+				t.Fatal("parser did not reach overflowing event")
+			}
+			if len(sub.Events) != 256 {
+				t.Fatalf("buffer has %d events, want 256", len(sub.Events))
+			}
+			cancel()
+			// Do not drain Events until cleanup has finished: draining would hide the bug.
+			select {
+			case <-body.closed:
+			case <-time.After(2 * time.Second):
+				t.Fatal("parser did not close response under backpressure")
+			}
+			streamErr, ok := <-sub.Err
+			if !ok || !errors.Is(streamErr, context.Canceled) {
+				t.Fatalf("cancellation error = %v, open = %t", streamErr, ok)
+			}
+			if _, ok := <-sub.Err; ok {
+				t.Fatal("error channel remains open")
+			}
+			count := 0
+			for range sub.Events {
+				count++
+			}
+			if count != 256 {
+				t.Fatalf("buffered events = %d, want 256", count)
+			}
+		})
+	}
+}
+
+func TestSubscribeSSECancellationHTTP(t *testing.T) {
+	for _, partial := range []bool{false, true} {
+		t.Run(fmt.Sprintf("partial=%t", partial), func(t *testing.T) {
+			released := make(chan struct{})
+			server := createTestServer(t, map[string]http.HandlerFunc{
+				"GET /api/subscribe/orders": func(w http.ResponseWriter, r *http.Request) {
+					defer close(released)
+					w.Header().Set("Content-Type", "text/event-stream")
+					if partial {
+						_, _ = fmt.Fprint(w, "event: mutation\ndata: {")
+					}
+					w.(http.Flusher).Flush()
+					<-r.Context().Done()
+				},
+			})
+			defer server.Close()
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			sub, err := createTestClient(t, server).SubscribeSSE(ctx, "orders", nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			cancel()
+			select {
+			case streamErr := <-sub.Err:
+				if !errors.Is(streamErr, context.Canceled) {
+					t.Fatalf("error = %v", streamErr)
+				}
+			case <-time.After(2 * time.Second):
+				t.Fatal("idle/in-flight read did not cancel")
+			}
+			if _, ok := <-sub.Err; ok {
+				t.Fatal("error channel remains open")
+			}
+			if _, ok := <-sub.Events; ok {
+				t.Fatal("unexpected mutation after cancellation")
+			}
+			select {
+			case <-released:
+			case <-time.After(2 * time.Second):
+				t.Fatal("server did not observe disconnect")
+			}
+		})
 	}
 }
