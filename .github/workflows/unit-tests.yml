@@ -1,8 +1,6 @@
 name: Unit Tests
 
 on:
-  push:
-    branches: [main, develop]
   pull_request:
     branches: [main, develop]
     # Listing `types:` replaces the default three, so `ready_for_review` is
