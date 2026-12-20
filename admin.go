@@ -361,7 +361,14 @@ func (a *AdminClient) CreateAPIKey(request CreateAPIKeyRequest) (*APIKey, error)
 // call makes no token exchange and sends no Authorization header, so it works
 // where AdminClient cannot be built. It sends one request and never retries.
 // Errors and the returned key never include config.APIKey or a response body.
+// A blank base URL or bootstrap key is refused before any request is built.
 func RegisterBootstrapAPIKey(config AdminClientConfig, request CreateAPIKeyRequest) (*APIKey, error) {
+	if strings.TrimSpace(config.BaseURL) == "" {
+		return nil, fmt.Errorf("base URL is required")
+	}
+	if strings.TrimSpace(config.APIKey) == "" {
+		return nil, fmt.Errorf("bootstrap API key is required")
+	}
 	body, err := registrationRequest(request, config.APIKey)
 	if err != nil {
 		return nil, err
@@ -398,15 +405,19 @@ func (c *Client) postUnauthenticated(path string, data any) ([]byte, error) {
 		return nil, fmt.Errorf("admin request failed")
 	}
 	defer func() { _ = resp.Body.Close() }()
-	responseBody, err := io.ReadAll(resp.Body)
-	if err != nil {
-		return nil, fmt.Errorf("admin response could not be read")
-	}
 	if resp.StatusCode >= 200 && resp.StatusCode < 300 {
+		// Bounded: a success body larger than the limit is refused, not buffered.
+		responseBody, readErr := io.ReadAll(io.LimitReader(resp.Body, maxAdminResponseBytes+1))
+		if readErr != nil || len(responseBody) > maxAdminResponseBytes {
+			return nil, fmt.Errorf("admin response could not be read")
+		}
 		return responseBody, nil
 	}
 	return nil, &HTTPError{StatusCode: resp.StatusCode, Message: "admin request failed"}
 }
+
+// maxAdminResponseBytes bounds a registration response. A key record is far smaller.
+const maxAdminResponseBytes = 1 << 20
 
 // ListAPIKeys returns secret-bearing key records. Store securely; never log.
 func (a *AdminClient) ListAPIKeys() ([]APIKey, error) {

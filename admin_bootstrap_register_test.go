@@ -248,6 +248,43 @@ func TestRegisterBootstrapAPIKeyRejectsUnreadableKey(t *testing.T) {
 	}
 }
 
+func TestRegisterBootstrapAPIKeyRejectsBlankCredentialsBeforeAnyRequest(t *testing.T) {
+	server, rec := newBootstrapServer(t, respondRegisteredKey)
+	tests := []struct {
+		name   string
+		config AdminClientConfig
+		want   string
+	}{
+		{"blank-key", AdminClientConfig{BaseURL: server.URL, APIKey: "   "}, "bootstrap API key is required"},
+		{"empty-key", AdminClientConfig{BaseURL: server.URL}, "bootstrap API key is required"},
+		{"blank-url", AdminClientConfig{BaseURL: " ", APIKey: bootstrapTestKey}, "base URL is required"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			_, err := RegisterBootstrapAPIKey(tt.config, CreateAPIKeyRequest{})
+			if err == nil || err.Error() != tt.want {
+				t.Fatalf("want %q, got %v", tt.want, err)
+			}
+		})
+	}
+	if n := rec.count("/api/auth/register"); n != 0 {
+		t.Errorf("blank credentials reached the server %d times", n)
+	}
+}
+
+func TestRegisterBootstrapAPIKeyRefusesOversizedSuccessBody(t *testing.T) {
+	server, rec := newBootstrapServer(t, func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = io.WriteString(w, strings.Repeat("x", maxAdminResponseBytes+1))
+	})
+	_, err := RegisterBootstrapAPIKey(AdminClientConfig{BaseURL: server.URL, APIKey: bootstrapTestKey}, CreateAPIKeyRequest{})
+	if err == nil || err.Error() != "admin response could not be read" {
+		t.Fatalf("want unreadable response for an oversized body, got %v", err)
+	}
+	if n := rec.count("/api/auth/register"); n != 1 {
+		t.Errorf("want one request, got %d", n)
+	}
+}
+
 func TestRegisterBootstrapClientConfiguration(t *testing.T) {
 	client := newRedactingAdminClient(AdminClientConfig{BaseURL: "https://example.test/", APIKey: bootstrapTestKey})
 	if client.httpClient.Timeout != 30*time.Second {
