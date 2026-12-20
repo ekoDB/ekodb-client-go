@@ -113,7 +113,9 @@ transport of their own.
 ## ⚙️ Configuration
 
 For key creation, listing, revocation and permission management, use the
-separate [`AdminClient`](docs/admin.md) in this same module.
+separate [`AdminClient`](docs/admin.md) in this same module. To register the
+first key with only the bootstrap key, use `RegisterBootstrapAPIKey`; see
+[Bootstrap registration](docs/admin.md#bootstrap-registration).
 
 ### Advanced Configuration
 

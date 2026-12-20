@@ -1,8 +1,11 @@
 package ekodb
 
 import (
+	"bytes"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"net/url"
 	"regexp"
@@ -100,12 +103,19 @@ func NewAdminClient(baseURL, apiKey string) (*AdminClient, error) {
 // NewAdminClientWithConfig authenticates with the same token cache and timeout
 // behavior as Client. Errors never retain response bodies or secret-bearing URLs.
 func NewAdminClientWithConfig(config AdminClientConfig) (*AdminClient, error) {
-	client := newUninitializedClient(ClientConfig{BaseURL: strings.TrimRight(config.BaseURL, "/"), APIKey: config.APIKey, Timeout: config.Timeout, Format: JSON})
-	client.redactErrors = true
+	client := newRedactingAdminClient(config)
 	if err := client.refreshToken(); err != nil {
 		return nil, err
 	}
 	return &AdminClient{client: client}, nil
+}
+
+// newRedactingAdminClient builds the uninitialized client behind every admin
+// path. It requests no token. Its errors never carry server text or a key.
+func newRedactingAdminClient(config AdminClientConfig) *Client {
+	client := newUninitializedClient(ClientConfig{BaseURL: strings.TrimRight(config.BaseURL, "/"), APIKey: config.APIKey, Timeout: config.Timeout, Format: JSON})
+	client.redactErrors = true
+	return client
 }
 
 // APIKeyAction is a registration grant. Registration accepts action arrays.
@@ -295,9 +305,10 @@ func decodeAdminKey(data []byte) (*APIKey, error) {
 	return &key, nil
 }
 
-// CreateAPIKey registers a key once. A timeout or transport error may mean it
-// was created; inspect uniquely labeled keys before deciding to retry manually.
-func (a *AdminClient) CreateAPIKey(request CreateAPIKeyRequest) (*APIKey, error) {
+// registrationRequest validates a registration and returns its wire body,
+// authenticated with apiKey. CreateAPIKey and RegisterBootstrapAPIKey share it,
+// so both send the same body and reject the same requests.
+func registrationRequest(request CreateAPIKeyRequest, apiKey string) (any, error) {
 	if request.CollectionPermissions == nil {
 		request.CollectionPermissions = map[string][]APIKeyAction{}
 	}
@@ -324,15 +335,77 @@ func (a *AdminClient) CreateAPIKey(request CreateAPIKeyRequest) (*APIKey, error)
 			}
 		}
 	}
-	body := struct {
+	return struct {
 		CreateAPIKeyRequest
 		APIKey string `json:"api_key"`
-	}{request, a.client.apiKey}
+	}{request, apiKey}, nil
+}
+
+// CreateAPIKey registers a key once. A timeout or transport error may mean it
+// was created; inspect uniquely labeled keys before deciding to retry manually.
+func (a *AdminClient) CreateAPIKey(request CreateAPIKeyRequest) (*APIKey, error) {
+	body, err := registrationRequest(request, a.client.apiKey)
+	if err != nil {
+		return nil, err
+	}
 	data, err := a.client.makeRequest(http.MethodPost, "/api/auth/register", body)
 	if err != nil {
 		return nil, err
 	}
 	return decodeAdminKey(data)
+}
+
+// RegisterBootstrapAPIKey registers a key using the bootstrap key in config.APIKey.
+//
+// The bootstrap key is a registration credential, not a registered key. This
+// call makes no token exchange and sends no Authorization header, so it works
+// where AdminClient cannot be built. It sends one request and never retries.
+// Errors and the returned key never include config.APIKey or a response body.
+func RegisterBootstrapAPIKey(config AdminClientConfig, request CreateAPIKeyRequest) (*APIKey, error) {
+	body, err := registrationRequest(request, config.APIKey)
+	if err != nil {
+		return nil, err
+	}
+	data, err := newRedactingAdminClient(config).postUnauthenticated("/api/auth/register", body)
+	if err != nil {
+		return nil, err
+	}
+	return decodeAdminKey(data)
+}
+
+// postUnauthenticated sends one JSON POST with no bearer token, no token
+// refresh and no retry. Only a client that redacts errors may use it: a
+// non-2xx status returns the redacted HTTPError that makeRequest returns.
+func (c *Client) postUnauthenticated(path string, data any) ([]byte, error) {
+	payload, err := json.Marshal(data)
+	if err != nil {
+		return nil, err
+	}
+	req, err := http.NewRequest(http.MethodPost, c.baseURL+path, bytes.NewReader(payload))
+	if err != nil {
+		return nil, fmt.Errorf("invalid admin request")
+	}
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Accept", "application/json")
+	resp, err := do(c.httpClient, req)
+	if err != nil {
+		// A refused redirect is the server's answer. Any other transport
+		// error may quote the request URL, so it is replaced.
+		var refused *HTTPError
+		if errors.As(err, &refused) {
+			return nil, err
+		}
+		return nil, fmt.Errorf("admin request failed")
+	}
+	defer func() { _ = resp.Body.Close() }()
+	responseBody, err := io.ReadAll(resp.Body)
+	if err != nil {
+		return nil, fmt.Errorf("admin response could not be read")
+	}
+	if resp.StatusCode >= 200 && resp.StatusCode < 300 {
+		return responseBody, nil
+	}
+	return nil, &HTTPError{StatusCode: resp.StatusCode, Message: "admin request failed"}
 }
 
 // ListAPIKeys returns secret-bearing key records. Store securely; never log.

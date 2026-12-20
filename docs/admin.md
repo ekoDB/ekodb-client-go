@@ -49,6 +49,35 @@ arrays normalize to read/write objects. The new wire shape
 Check `key.RippleWarning` before installing a new key: a non-nil warning means
 registration succeeded locally but replication to peers failed.
 
+## Bootstrap registration
+
+When only the bootstrap key is available, register the first key with
+`RegisterBootstrapAPIKey`. It takes the same `CreateAPIKeyRequest` as
+`CreateAPIKey` and the same `AdminClientConfig` as `NewAdminClientWithConfig`,
+with `APIKey` set to the bootstrap key:
+
+```go
+key, err := ekodb.RegisterBootstrapAPIKey(ekodb.AdminClientConfig{
+    BaseURL: os.Getenv("API_BASE_URL"),
+    APIKey:  os.Getenv("API_BOOTSTRAP_KEY"),
+}, ekodb.CreateAPIKeyRequest{
+    Label:   "admin-replacement",
+    IsAdmin: true,
+})
+if err != nil {
+    return err
+}
+// Key records contain secrets. Never log them.
+```
+
+The bootstrap key is a registration credential, not a registered key. The call
+sends one `POST /api/auth/register` with the key in the body and no
+`Authorization` header. It makes no token exchange, so
+`NewAdminClientWithConfig` cannot be used with that key. It does not retry: a
+timeout or transport error may mean the key was created, so check the labelled
+keys before registering again. Errors and the returned key never include the
+bootstrap key or a response body.
+
 ## Permission routes and versions
 
 Version 0.80.0 moves permission routes under `/api/auth/keys/{id}/permissions`.
