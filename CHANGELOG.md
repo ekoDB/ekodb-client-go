@@ -6,6 +6,16 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Added
+
+- `RegisterBootstrapAPIKey` registers the first API key with only the bootstrap
+  admin key. It takes the same `CreateAPIKeyRequest` and `AdminClientConfig` as
+  the admin client, sends one unauthenticated `POST /api/auth/register` with no
+  token exchange and no retry, and returns redacted errors that never contain
+  the key or a response body (ekoDB/ekodb-client#522).
+
 ## [0.41.0] - 2026-12-16
 
 ### Fixed
