@@ -223,8 +223,12 @@ func TestUpdateSchemaConstraintsRequestShape(t *testing.T) {
 	if !ok {
 		t.Fatalf("constraints.email is not a JSON object: %v", constraintsMap["email"])
 	}
-	if emailRaw["field_type"] != "string" {
-		t.Errorf("constraints.email.field_type = %v, want %q", emailRaw["field_type"], "string")
+	// The caller passed "string"; the server only accepts the exact-case name.
+	if emailRaw["field_type"] != "String" {
+		t.Errorf("constraints.email.field_type = %v, want %q", emailRaw["field_type"], "String")
+	}
+	if fieldType != "string" {
+		t.Errorf("the caller's field type was modified to %q; it must stay %q", fieldType, "string")
 	}
 	if emailRaw["required"] != true {
 		t.Errorf("constraints.email.required = %v, want true", emailRaw["required"])
@@ -329,5 +333,87 @@ func TestUpdateSchemaConstraintsCollectionEscaped(t *testing.T) {
 	wantPath := "/api/schemas/a%2Fb%20c"
 	if got.escapedPath != wantPath {
 		t.Errorf("escaped path = %q, want %q", got.escapedPath, wantPath)
+	}
+}
+
+// UpdateSchemaConstraints sends a field_type too, and the server compares it in
+// exact case, so it must normalise and reject the same way CreateCollection does.
+func TestUpdateSchemaConstraintsNormalisesEveryFieldType(t *testing.T) {
+	for _, valid := range ValidFieldTypes {
+		for _, input := range []string{valid, strings.ToLower(valid), strings.ToUpper(valid)} {
+			t.Run(input, func(t *testing.T) {
+				var sent map[string]map[string]map[string]interface{}
+				server := createTestServer(t, map[string]http.HandlerFunc{
+					"PUT /api/schemas/things": func(w http.ResponseWriter, r *http.Request) {
+						_ = json.NewDecoder(r.Body).Decode(&sent)
+						w.Header().Set("Content-Type", "application/json")
+						_, _ = w.Write([]byte(`{}`))
+					},
+				})
+				defer server.Close()
+				client := createTestClient(t, server)
+				fieldType := input
+				err := client.UpdateSchemaConstraints("things", map[string]SchemaConstraintUpdate{
+					"f": {FieldType: &fieldType},
+				})
+				if err != nil {
+					t.Fatalf("UpdateSchemaConstraints(%q): %v", input, err)
+				}
+				if got := sent["constraints"]["f"]["field_type"]; got != valid {
+					t.Errorf("wire field_type = %v, want %q", got, valid)
+				}
+				if fieldType != input {
+					t.Errorf("the caller's field type was modified to %q, want %q", fieldType, input)
+				}
+			})
+		}
+	}
+}
+
+func TestUpdateSchemaConstraintsRejectsUnknownFieldTypeBeforeRequest(t *testing.T) {
+	for _, bad := range []string{"Strings", "", "text", " String", "int"} {
+		t.Run("name="+bad, func(t *testing.T) {
+			requests := 0
+			server := createTestServer(t, map[string]http.HandlerFunc{
+				"PUT /api/schemas/things": func(w http.ResponseWriter, r *http.Request) {
+					requests++
+					w.WriteHeader(http.StatusOK)
+				},
+			})
+			defer server.Close()
+			client := createTestClient(t, server)
+			fieldType := bad
+			err := client.UpdateSchemaConstraints("things", map[string]SchemaConstraintUpdate{
+				"bad": {FieldType: &fieldType},
+			})
+			if err == nil || !strings.Contains(err.Error(), "invalid field type") || !strings.Contains(err.Error(), `"bad"`) {
+				t.Fatalf("UpdateSchemaConstraints error = %v, want an invalid field type error naming the field", err)
+			}
+			if requests != 0 {
+				t.Errorf("UpdateSchemaConstraints sent %d request(s) for an unknown field type", requests)
+			}
+		})
+	}
+}
+
+func TestUpdateSchemaConstraintsWithoutFieldTypeIsSentUnchanged(t *testing.T) {
+	var sent map[string]map[string]map[string]interface{}
+	server := createTestServer(t, map[string]http.HandlerFunc{
+		"PUT /api/schemas/things": func(w http.ResponseWriter, r *http.Request) {
+			_ = json.NewDecoder(r.Body).Decode(&sent)
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{}`))
+		},
+	})
+	defer server.Close()
+	client := createTestClient(t, server)
+	required := true
+	if err := client.UpdateSchemaConstraints("things", map[string]SchemaConstraintUpdate{
+		"f": {Required: &required},
+	}); err != nil {
+		t.Fatalf("UpdateSchemaConstraints: %v", err)
+	}
+	if _, present := sent["constraints"]["f"]["field_type"]; present {
+		t.Errorf("field_type was sent although the caller did not set it: %v", sent["constraints"]["f"])
 	}
 }

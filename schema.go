@@ -350,9 +350,28 @@ func EnumValues(values ...interface{}) *[]interface{} {
 // (clearing the field's enums) and EnumValues(values...) sets them; see
 // SchemaConstraintUpdate.
 //
+// A FieldType that is set is checked first: a name in any casing of
+// ValidFieldTypes is sent in the server's exact spelling, and an unknown name
+// returns an error before any request. The caller's constraints and the strings
+// they point to are not modified.
+//
 // It PUTs to /api/schemas/{collection} with body {"constraints": constraints},
 // matching the server's schema-constraints-update request contract.
 func (c *Client) UpdateSchemaConstraints(collection string, constraints map[string]SchemaConstraintUpdate) error {
+	if constraints != nil {
+		checked := make(map[string]SchemaConstraintUpdate, len(constraints))
+		for name, update := range constraints {
+			if update.FieldType != nil {
+				normalized, err := NormalizeFieldType(*update.FieldType)
+				if err != nil {
+					return fmt.Errorf("field %q: %w", name, err)
+				}
+				update.FieldType = &normalized
+			}
+			checked[name] = update
+		}
+		constraints = checked
+	}
 	endpoint := fmt.Sprintf("/api/schemas/%s", url.PathEscape(collection))
 	body := map[string]interface{}{
 		"constraints": constraints,
