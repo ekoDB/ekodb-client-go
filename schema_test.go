@@ -2,8 +2,92 @@ package ekodb
 
 import (
 	"encoding/json"
+	"net/http"
+	"strings"
 	"testing"
 )
+
+func TestFieldTypeCaseNormalisation(t *testing.T) {
+	if len(ValidFieldTypes) != 16 {
+		t.Fatalf("ValidFieldTypes has %d names, want 16", len(ValidFieldTypes))
+	}
+	for _, exact := range ValidFieldTypes {
+		for _, input := range []string{exact, strings.ToLower(exact), strings.ToUpper(exact)} {
+			t.Run(exact+"/"+input, func(t *testing.T) {
+				if got := NewFieldTypeSchemaBuilder(input).Build().FieldType; got != exact {
+					t.Errorf("NewFieldTypeSchemaBuilder(%q) FieldType = %q, want %q", input, got, exact)
+				}
+				checked, err := NewFieldTypeSchemaBuilderChecked(input)
+				if err != nil {
+					t.Fatalf("NewFieldTypeSchemaBuilderChecked(%q) error: %v", input, err)
+				}
+				if got := checked.Build().FieldType; got != exact {
+					t.Errorf("NewFieldTypeSchemaBuilderChecked(%q) FieldType = %q, want %q", input, got, exact)
+				}
+				if got, err := NormalizeFieldType(input); err != nil || got != exact {
+					t.Errorf("NormalizeFieldType(%q) = %q, %v; want %q", input, got, err, exact)
+				}
+			})
+		}
+	}
+}
+
+func TestFieldTypeUnknownNameRejectedBeforeRequest(t *testing.T) {
+	for _, bad := range []string{"Strings", "", "text", " String", "int"} {
+		t.Run("name="+bad, func(t *testing.T) {
+			if _, err := NewFieldTypeSchemaBuilderChecked(bad); err == nil {
+				t.Errorf("NewFieldTypeSchemaBuilderChecked(%q) returned no error", bad)
+			}
+			if _, err := NormalizeFieldType(bad); err == nil {
+				t.Errorf("NormalizeFieldType(%q) returned no error", bad)
+			}
+
+			requests := 0
+			server := createTestServer(t, map[string]http.HandlerFunc{
+				"POST /api/collections/things": func(w http.ResponseWriter, r *http.Request) {
+					requests++
+					w.WriteHeader(http.StatusOK)
+				},
+			})
+			defer server.Close()
+			client := createTestClient(t, server)
+			schema := NewSchemaBuilder().
+				AddField("ok", NewFieldTypeSchemaBuilder("string").Build()).
+				AddField("bad", NewFieldTypeSchemaBuilder(bad).Build()).
+				Build()
+			err := client.CreateCollection("things", schema)
+			if err == nil || !strings.Contains(err.Error(), "invalid field type") {
+				t.Fatalf("CreateCollection error = %v, want invalid field type", err)
+			}
+			if requests != 0 {
+				t.Errorf("CreateCollection sent %d request(s) for an unknown field type", requests)
+			}
+		})
+	}
+}
+
+func TestCreateCollectionNormalisesStructLiteralFieldType(t *testing.T) {
+	var sent map[string]map[string]map[string]interface{}
+	server := createTestServer(t, map[string]http.HandlerFunc{
+		"POST /api/collections/things": func(w http.ResponseWriter, r *http.Request) {
+			_ = json.NewDecoder(r.Body).Decode(&sent)
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{}`))
+		},
+	})
+	defer server.Close()
+	client := createTestClient(t, server)
+	schema := Schema{Fields: map[string]FieldTypeSchema{"id": {FieldType: "uuid"}}}
+	if err := client.CreateCollection("things", schema); err != nil {
+		t.Fatalf("CreateCollection: %v", err)
+	}
+	if got := sent["fields"]["id"]["field_type"]; got != "UUID" {
+		t.Errorf("wire field_type = %v, want UUID", got)
+	}
+	if schema.Fields["id"].FieldType != "uuid" {
+		t.Errorf("caller's schema was mutated: %q", schema.Fields["id"].FieldType)
+	}
+}
 
 func TestVectorIndexEfSearchWire(t *testing.T) {
 	encode := func(schema FieldTypeSchema) map[string]interface{} {

@@ -381,6 +381,18 @@ err := client.CreateCollection("users", schema)
 schema, err := client.GetSchema("users")
 ```
 
+The server accepts 16 field types (`ekodb.ValidFieldTypes`): `String`,
+`Integer`, `Float`, `Boolean`, `DateTime`, `UUID`, `Array`, `Object`, `Decimal`,
+`Bytes`, `Null`, `Number`, `Set`, `Vector`, `Binary` and `Duration`. It compares
+them in exact case, so the builder takes any casing (`"string"`, `"STRING"`) and
+sends the exact spelling. `NewFieldTypeSchemaBuilderChecked` returns an error
+for an unknown name at construction; `CreateCollection` also refuses an unknown
+field type before sending a request.
+
+```go
+fb, err := ekodb.NewFieldTypeSchemaBuilderChecked("text") // error: invalid field type "text"
+```
+
 ### Join Operations
 
 ```go
