@@ -5,7 +5,30 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/url"
+	"strings"
 )
+
+// ValidFieldTypes lists the field type names the server accepts for a schema's
+// field_type. The server compares them in exact case, so these are the spellings
+// that go on the wire.
+var ValidFieldTypes = []string{
+	"String", "Integer", "Float", "Boolean", "DateTime", "UUID", "Array", "Object",
+	"Decimal", "Bytes", "Null", "Number", "Set", "Vector", "Binary", "Duration",
+}
+
+// NormalizeFieldType returns the server's exact spelling of fieldType, matching
+// the name in any casing ("string", "STRING" and "String" all give "String"). It
+// returns an error naming the valid types when fieldType is not one of
+// ValidFieldTypes.
+func NormalizeFieldType(fieldType string) (string, error) {
+	for _, valid := range ValidFieldTypes {
+		if strings.EqualFold(fieldType, valid) {
+			return valid, nil
+		}
+	}
+	return "", fmt.Errorf("invalid field type %q: must be one of %s (any casing)",
+		fieldType, strings.Join(ValidFieldTypes, ", "))
+}
 
 // VectorIndexAlgorithm represents the vector index algorithm
 type VectorIndexAlgorithm string
@@ -77,13 +100,31 @@ type FieldTypeSchemaBuilder struct {
 	schema FieldTypeSchema
 }
 
-// NewFieldTypeSchemaBuilder creates a new FieldTypeSchemaBuilder
+// NewFieldTypeSchemaBuilder creates a new FieldTypeSchemaBuilder. A name in
+// ValidFieldTypes is accepted in any casing and stored in the server's exact
+// spelling. A name that is not valid is stored unchanged, because this
+// constructor has no error to return (its signature is public API);
+// CreateCollection then refuses the schema before sending a request. Use
+// NewFieldTypeSchemaBuilderChecked to be told at construction time.
 func NewFieldTypeSchemaBuilder(fieldType string) *FieldTypeSchemaBuilder {
+	if normalized, err := NormalizeFieldType(fieldType); err == nil {
+		fieldType = normalized
+	}
 	return &FieldTypeSchemaBuilder{
 		schema: FieldTypeSchema{
 			FieldType: fieldType,
 		},
 	}
+}
+
+// NewFieldTypeSchemaBuilderChecked is NewFieldTypeSchemaBuilder with an error
+// for a name that is not in ValidFieldTypes (in any casing). No request is made.
+func NewFieldTypeSchemaBuilderChecked(fieldType string) (*FieldTypeSchemaBuilder, error) {
+	normalized, err := NormalizeFieldType(fieldType)
+	if err != nil {
+		return nil, err
+	}
+	return NewFieldTypeSchemaBuilder(normalized), nil
 }
 
 // Required sets the field as required
@@ -219,8 +260,22 @@ func (sb *SchemaBuilder) Build() Schema {
 	return sb.schema
 }
 
-// CreateCollection creates a collection with schema
+// CreateCollection creates a collection with schema. Every field's FieldType is
+// checked first: a name in any casing of ValidFieldTypes is sent in the server's
+// exact spelling, and an unknown name returns an error before any request.
 func (c *Client) CreateCollection(collection string, schema Schema) error {
+	if schema.Fields != nil {
+		fields := make(map[string]FieldTypeSchema, len(schema.Fields))
+		for name, field := range schema.Fields {
+			normalized, err := NormalizeFieldType(field.FieldType)
+			if err != nil {
+				return fmt.Errorf("field %q: %w", name, err)
+			}
+			field.FieldType = normalized
+			fields[name] = field
+		}
+		schema.Fields = fields
+	}
 	endpoint := fmt.Sprintf("/api/collections/%s", url.PathEscape(collection))
 	_, err := c.makeRequest("POST", endpoint, schema)
 	return err
