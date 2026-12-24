@@ -6,6 +6,20 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Fixed
+
+- Schema field types are sent in the exact case the server accepts. The server
+  refuses `"string"` and accepts `"String"`, and the builder used to pass any
+  name through. `NewFieldTypeSchemaBuilder` now stores a known name in its exact
+  case (any casing of the 16 names), the new `NewFieldTypeSchemaBuilderChecked`
+  returns an error for an unknown name, and `NormalizeFieldType` and
+  `ValidFieldTypes` are exported. `CreateCollection` and
+  `UpdateSchemaConstraints` normalise every `field_type` and return an error for
+  an unknown name before any request, without changing the caller's values
+  (ekoDB/ekodb-client-go#163).
+
 ## [0.42.0] - 2026-12-20
 
 ### Added
