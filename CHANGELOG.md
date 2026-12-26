@@ -6,6 +6,14 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.43.1] - 2026-12-26
+
+### Changed
+
+- Version alignment: bump `version.json` to `0.43.1` to match
+  `ekoDB/ekodb-client` v0.43.1 (maintenance dependency wave across Rust,
+  TypeScript, Python, and Kotlin clients; no Go API or behavior changes).
+
 ## [0.43.0] - 2026-12-24
 
 ### Fixed
